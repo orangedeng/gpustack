@@ -78,6 +78,7 @@ def _build_candidate(
     model_name: str,
     weight: Optional[int],
     max_running_requests: Optional[int],
+    fallback: bool = False,
 ) -> Dict[str, Any]:
     candidate: Dict[str, Any] = {
         "cluster": cluster,
@@ -91,6 +92,11 @@ def _build_candidate(
         candidate["weight"] = weight
     if max_running_requests is not None:
         candidate["maxRunningRequests"] = max_running_requests
+    # The fallback tier mark: the gateway plugin excludes these candidates
+    # from normal selection and only selects them once a failure
+    # re-selection pass has exhausted the main tier.
+    if fallback:
+        candidate["fallback"] = True
     return candidate
 
 
@@ -126,6 +132,25 @@ def _is_fallback_target(target: ModelRouteTarget) -> bool:
     return bool(target.fallback_status_codes)
 
 
+async def route_lb_enabled(
+    cfg: Config, session: AsyncSession, model_route: ModelRoute
+) -> bool:
+    """Whether LB is (or would be) active for this route right now — the
+    same decision ``sync_model_route_lb`` makes. The fallback plugin uses
+    it to choose between its legacy artifacts (fallback ingress + filter)
+    and the LB re-selection path (the redirect rides the LB EnvoyFilter,
+    and gpustack-lb re-selects within the candidate pool)."""
+    if not lb_module_available(cfg):
+        return False
+    fresh = await ModelRoute.one_by_id(session, model_route.id)
+    if fresh is None or fresh.deleted_at is not None:
+        return False
+    policy = lb_policy_from_meta(fresh.meta)
+    if policy is not None and not policy.enabled:
+        return False
+    return await render_route(session, fresh) is not None
+
+
 async def render_route(
     session: AsyncSession, route: ModelRoute
 ) -> Optional[Tuple[List[Dict[str, Any]], Dict[str, Dict[str, str]]]]:
@@ -142,26 +167,30 @@ async def render_route(
     targets: List[ModelRouteTarget] = await ModelRouteTarget.all_by_field(
         session, "route_id", route.id
     )
-    # The mixed-weights verdict is state-independent, exactly like
-    # _derive_lb_mode and the API's write-time check: the same set of
-    # candidate targets must classify identically everywhere, or the
-    # reported lb_mode and the actual render decision disagree as
-    # targets flap between ACTIVE and UNAVAILABLE.
-    candidate_targets = [
-        t for t in targets if t.deleted_at is None and not _is_fallback_target(t)
+    # Fallback-declared targets render as fallback-tier candidates (the
+    # gateway plugin selects them only when a failure re-selection pass
+    # exhausts the main tier); the weighted main pool excludes them, so
+    # the mixed-weights check runs over the main tier alone.
+    main_targets = [t for t in targets if t.deleted_at is None and not _is_fallback_target(t)]
+    fallback_targets = [
+        t
+        for t in targets
+        if t.deleted_at is None and _is_fallback_target(t) and t.state == TargetStateEnum.ACTIVE
     ]
-    weighted = [t for t in candidate_targets if t.weight and t.weight > 0]
-    if weighted and len(weighted) != len(candidate_targets):
+    weighted = [t for t in main_targets if t.weight and t.weight > 0]
+    if weighted and len(weighted) != len(main_targets):
         logger.error(
             "Route %s: refusing LB — %d of %d candidate targets carry a weight; "
             "either all targets are weighted or none may be",
             route.id,
             len(weighted),
-            len(candidate_targets),
+            len(main_targets),
         )
         return None
 
-    active_targets = [t for t in candidate_targets if t.state == TargetStateEnum.ACTIVE]
+    active_targets = [
+        t for t in main_targets if t.state == TargetStateEnum.ACTIVE
+    ] + fallback_targets
 
     candidates: List[Dict[str, Any]] = []
     model_mappers: Dict[str, Dict[str, str]] = {}
@@ -179,10 +208,12 @@ async def render_route(
     # same split through hamilton_calculate_weight's LCM scaling; here the
     # scaled weight lands on candidates untouched — the plugin's dice roll
     # is over totalWeight with no sum-to-100 budget, so the split stays
-    # exact with no Hamilton rounding.
+    # exact with no Hamilton rounding. Fallback-tier targets carry no
+    # weight: the tier is ordinal (after the main pool), not proportional.
+    scaled = scale_weight([(t.weight or 0, len(r)) for t, r in rendered_targets])
     scaled_weights = [
-        w
-        for w, _ in scale_weight([(t.weight or 0, len(r)) for t, r in rendered_targets])
+        w if not _is_fallback_target(rendered_targets[i][0]) else 0
+        for i, (w, _) in enumerate(scaled)
     ]
 
     for (target, registries), per_endpoint_weight in zip(
@@ -200,6 +231,7 @@ async def render_route(
                     model_name,
                     per_endpoint_weight,
                     target.max_running_requests,
+                    fallback=_is_fallback_target(target),
                 )
             )
         # The main-path rewrite rides the LB selection: each candidate
@@ -213,9 +245,7 @@ async def render_route(
     return candidates, model_mappers
 
 
-def cluster_header_envoy_filter(
-    name: str, namespace: str, route_name: str
-) -> EnvoyFilter:
+def cluster_header_envoy_filter(name: str, namespace: str, route_name: str) -> EnvoyFilter:
     return EnvoyFilter(
         metadata={
             "name": name,
@@ -261,7 +291,9 @@ async def _ensure_envoy_filter(
         return
 
     body = cluster_header_envoy_filter(
-        name=name, namespace=namespace, route_name=ingress_name
+        name=name,
+        namespace=namespace,
+        route_name=ingress_name,
     )
     try:
         await istio_networking_api.create_envoyfilter(namespace=namespace, body=body)

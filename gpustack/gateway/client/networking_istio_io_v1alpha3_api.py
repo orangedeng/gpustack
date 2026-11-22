@@ -224,6 +224,7 @@ def get_4xx_5xx_fallback_value(
     ingress_name: str,
     fallback_header: str = "x-higress-fallback-from",
     extra_req_headers: Optional[Dict[str, str]] = None,
+    include_response_headers: bool = True,
 ) -> Dict[str, Any]:
     response_headers = [
         {
@@ -246,10 +247,16 @@ def get_4xx_5xx_fallback_value(
         "max_internal_redirects": 10,
         "only_redirect_upstream_code": False,
         "request_headers_to_add": request_headers,
-        "response_headers_to_add": response_headers,
         "use_original_request_body": True,
         "use_original_request_uri": True,
     }
+    # The marker on the RESPONSE side leaks the internal-redirect state to
+    # the client (it lands on the final response whenever a redirect fired).
+    # Consumers (the fallback ingress matcher, gpustack-lb's re-selection)
+    # only ever read the REQUEST-side header, so callers driving the LB
+    # re-selection path pass include_response_headers=False.
+    if include_response_headers:
+        redirect_policy["response_headers_to_add"] = response_headers
 
     action = {
         "name": "action",
@@ -307,6 +314,7 @@ def get_ingress_fallback_envoyfilter(
     fallback_header: str = "x-higress-fallback-from",
     labels: Optional[Dict[str, str]] = None,
     extra_req_headers: Optional[Dict[str, str]] = None,
+    include_response_headers: bool = True,
 ) -> EnvoyFilter:
     object_match = EnvoyConfigObjectMatch(
         context=MatchContextEnum.GATEWAY,
@@ -332,7 +340,10 @@ def get_ingress_fallback_envoyfilter(
                     patch=Patch(
                         operation=OperationStringEnum.MERGE,
                         value=get_4xx_5xx_fallback_value(
-                            ingress_name, fallback_header, extra_req_headers
+                            ingress_name,
+                            fallback_header,
+                            extra_req_headers,
+                            include_response_headers=include_response_headers,
                         ),
                     ),
                 )

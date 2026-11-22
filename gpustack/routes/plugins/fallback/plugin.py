@@ -120,6 +120,40 @@ class FallbackPlugin(RoutePlugin):
         from gpustack.gateway import utils as mcp_handler
         from gpustack.server.bus import EventType
 
+        # LB re-selection mode: with LB active on this route the redirected
+        # request re-enters the route itself and gpustack-lb re-selects
+        # within its candidate pool (fallback-declared targets render as a
+        # fallback tier there). The fallback ingress is reclaimed — it
+        # would otherwise still match x-higress-fallback-from and steal the
+        # redirect — but the redirect filter itself stays on its **legacy
+        # CR name** and is updated in place: an upgrade rewrites the spec
+        # through the same diff path instead of leaving a stale filter
+        # next to a new one.
+        from gpustack.routes.plugins.lb.reconciler import route_lb_enabled
+
+        if not ctx.event_is_delete and await route_lb_enabled(
+            ctx.cfg, ctx.session, ctx.model_route
+        ):
+            await mcp_handler.ensure_model_ingress(
+                ingress_class_name=ctx.cfg.gateway_ingress_class,
+                event_type=EventType.DELETED,
+                ingress_name=mcp_handler.fallback_ingress_name(ctx.ingress_name),
+                route_name=ctx.effective_name or ctx.model_route.name,
+                namespace=ctx.cfg.get_namespace(),
+                destinations=[],
+                networking_api=ctx.networking_api,
+                included_generic_route=False,
+                included_proxy_route=ctx.model_route.generic_proxy,
+            )
+            await mcp_handler.ensure_fallback_filter(
+                event_type=EventType.UPDATED,
+                ingress_name=ctx.ingress_name,
+                namespace=ctx.cfg.get_namespace(),
+                networking_istio_api=ctx.istio_networking_api,
+                lb_reselect=True,
+            )
+            return
+
         # The redirect must exist only when the fallback actually has a
         # place to go. A declared fallback target whose model is stopped
         # (or otherwise not ACTIVE) yields no fallback destination; with

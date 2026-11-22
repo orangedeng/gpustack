@@ -189,13 +189,80 @@ class TestRenderRoute:
                 candidates, _ = asyncio.run(render_route(None, route))
             assert [c["weight"] for c in candidates] == expected
 
+    def test_fallback_target_renders_as_fallback_tier(self):
+        # A fallback-declared target renders as a candidate carrying
+        # fallback: true and NO weight (the tier is ordinal, after the
+        # main pool), so the gateway plugin keeps it out of normal
+        # selection entirely; a mixed weighted main pool plus an
+        # unweighted fallback target stays legal.
+        import asyncio
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        from gpustack.routes.plugins.lb import reconciler
+        from gpustack.routes.plugins.lb.reconciler import render_route
+        from gpustack.schemas.model_routes import (
+            ModelRoute,
+            ModelRouteTarget,
+            TargetStateEnum,
+        )
+
+        def _registry(name):
+            return SimpleNamespace(port=80, get_service_name=lambda: name)
+
+        async def destinations(session, target):
+            return [(1, f"m{target.id}", _registry(f"model-{target.id}.static"))]
+
+        route = ModelRoute(id=1, name="r", targets=0, ready_targets=0)
+        targets = [
+            ModelRouteTarget(
+                id=1,
+                name="main",
+                route_name="r",
+                route_id=1,
+                weight=100,
+                state=TargetStateEnum.ACTIVE,
+            ),
+            ModelRouteTarget(
+                id=2,
+                name="fb",
+                route_name="r",
+                route_id=1,
+                weight=None,
+                state=TargetStateEnum.ACTIVE,
+                fallback_status_codes=["5xx"],
+            ),
+        ]
+
+        async def shim(cls, session, field=None, value=None, _targets=targets):
+            return _targets
+
+        with (
+            patch.object(ModelRouteTarget, "all_by_field", classmethod(shim)),
+            patch.object(reconciler, "_destinations_for_target", destinations),
+        ):
+            candidates, mappers = asyncio.run(render_route(None, route))
+
+        assert len(candidates) == 2
+        fb = [c for c in candidates if c["targetId"] == "2"]
+        assert len(fb) == 1
+        assert fb[0]["fallback"] is True
+        assert "weight" not in fb[0]
+        main = [c for c in candidates if c["targetId"] == "1"]
+        assert "fallback" not in main[0]
+        assert main[0]["weight"] == 100
+        # The fallback target still gets its model rewrite group.
+        assert "2" in mappers
+
 
 class TestSyncModelRouteLb:
     """The LB matchRule is declared on the collector, not written
     directly: one declaration for the shared CR (upsert when candidates
     render, strip otherwise), the EnvoyFilter written directly."""
 
-    def _run(self, monkeypatch, rendered, meta=None, delete=False):
+    def _run(
+        self, monkeypatch, rendered, meta=None, delete=False
+    ):
         import asyncio
 
         from gpustack.routes.plugins.artifacts import RouteArtifactCollector
