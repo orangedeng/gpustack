@@ -4,7 +4,6 @@ from kubernetes_asyncio.client import V1ObjectMeta
 from typing import List, Optional, Dict, Any
 from pydantic import BaseModel, Field
 
-
 # --- McpBridge Data Structures (Pydantic) ---
 
 GROUP = "networking.istio.io"
@@ -220,11 +219,26 @@ class NetworkingIstioIoV1Alpha3Api:
         )
 
 
+# The redirect budget every route gets unless plugins.lb.max_retries says
+# otherwise. Historically the only bound on re-selection; now a backstop.
+DEFAULT_MAX_INTERNAL_REDIRECTS = 10
+
+# Response header the LB plugin sets on its OWN rejection: "this request is
+# final, do not re-enter". The value is the verdict; gpustack-lb's reject.go
+# and this tuple must agree -- the redirect predicate below enumerates the
+# values rather than matching "header present", because the TypedStruct path
+# this config travels drops the empty google_re2 message a presence regex
+# needs (the gateway NACKs it: "engine_type is required").
+LB_REJECTION_HEADER = "x-gpustack-lb-reject"
+LB_REJECTION_REASONS = ("no_candidate", "max_inflight")
+
+
 def get_4xx_5xx_fallback_value(
     ingress_name: str,
     fallback_header: str = "x-higress-fallback-from",
     extra_req_headers: Optional[Dict[str, str]] = None,
     include_response_headers: bool = True,
+    max_internal_redirects: Optional[int] = None,
 ) -> Dict[str, Any]:
     response_headers = [
         {
@@ -244,7 +258,23 @@ def get_4xx_5xx_fallback_value(
 
     redirect_policy = {
         "keep_original_response_code": False,
-        "max_internal_redirects": 10,
+        # A backstop against loops, not the mechanism: with
+        # only_redirect_upstream_code set, a dead end terminates on the
+        # plugin's first rejection and the number of passes is bounded by
+        # the pool. plugins.lb.max_retries overrides it per route.
+        "max_internal_redirects": (
+            DEFAULT_MAX_INTERNAL_REDIRECTS
+            if max_internal_redirects is None
+            else max_internal_redirects
+        ),
+        # Deliberately false. Only_redirect_upstream_code sounds like the
+        # right switch for "leave the LB plugin's own rejection alone", but a
+        # candidate whose endpoint is down (UC/UF) or times out (UT) yields an
+        # Envoy-synthesised 503/504 as well -- and those MUST still re-select.
+        # Measured with it true: a route pinned to a dead port with a healthy
+        # fallback returned Envoy's bare 503 to the client, no redirect at
+        # all. The plugin's rejection is singled out by header instead, in
+        # the predicate below.
         "only_redirect_upstream_code": False,
         "request_headers_to_add": request_headers,
         "use_original_request_body": True,
@@ -280,14 +310,48 @@ def get_4xx_5xx_fallback_value(
             }
         }
 
+    # The LB plugin's own rejection carries LB_REJECTION_HEADER with one of
+    # LB_REJECTION_REASONS; every other 4xx/5xx -- upstream errors, connection
+    # failures, timeouts -- re-enters the route so re-selection can find a
+    # healthy peer.
+    def predicate_lb_rejection(reason: str) -> Dict[str, Any]:
+        return {
+            "single_predicate": {
+                "input": {
+                    "name": f"lb_{reason}",
+                    "typed_config": {
+                        "@type": "type.googleapis.com/envoy.type.matcher.v3.HttpResponseHeaderMatchInput",
+                        "header_name": LB_REJECTION_HEADER,
+                    },
+                },
+                "value_match": {"exact": reason},
+            }
+        }
+
     # matcher
     matcher = {
         "on_match": {"action": action},
         "predicate": {
-            "or_matcher": {
+            "and_matcher": {
                 "predicate": [
-                    predicate_response_code("4xx"),
-                    predicate_response_code("5xx"),
+                    {
+                        "or_matcher": {
+                            "predicate": [
+                                predicate_response_code("4xx"),
+                                predicate_response_code("5xx"),
+                            ]
+                        }
+                    },
+                    {
+                        "not_matcher": {
+                            "or_matcher": {
+                                "predicate": [
+                                    predicate_lb_rejection(reason)
+                                    for reason in LB_REJECTION_REASONS
+                                ]
+                            }
+                        }
+                    },
                 ]
             }
         },
@@ -315,6 +379,7 @@ def get_ingress_fallback_envoyfilter(
     labels: Optional[Dict[str, str]] = None,
     extra_req_headers: Optional[Dict[str, str]] = None,
     include_response_headers: bool = True,
+    max_internal_redirects: Optional[int] = None,
 ) -> EnvoyFilter:
     object_match = EnvoyConfigObjectMatch(
         context=MatchContextEnum.GATEWAY,
@@ -344,6 +409,7 @@ def get_ingress_fallback_envoyfilter(
                             fallback_header,
                             extra_req_headers,
                             include_response_headers=include_response_headers,
+                            max_internal_redirects=max_internal_redirects,
                         ),
                     ),
                 )

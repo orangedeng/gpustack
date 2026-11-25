@@ -116,6 +116,22 @@ class TestBuildCandidate:
     def test_no_groups_renders_no_key(self):
         assert "groups" not in LBPolicyConfig.model_validate({}).to_gateway_rule()
 
+    @pytest.mark.parametrize("bad", [-1, 0, 101, 2.5])
+    def test_max_retries_bounds(self, bad):
+        # 0 is rejected on purpose: the gateway treats it as 1, so it would
+        # promise "no re-selection" and deliver one pass anyway.
+        with pytest.raises(ValidationError):
+            LBPolicyConfig.model_validate({"max_retries": bad})
+
+    def test_max_retries_is_not_a_wasm_knob(self):
+        # It budgets the redirect filter's re-selection passes; the wasm
+        # plugin never reads it, so to_gateway_rule must not carry it.
+        config = LBPolicyConfig.model_validate({"max_retries": 3})
+        assert config.max_retries == 3
+        assert "max_retries" not in config.to_gateway_rule()
+        assert "maxRetries" not in config.to_gateway_rule()
+        assert LBPolicyConfig.model_validate({}).max_retries is None
+
     def test_keep_groups_narrows_definitions(self):
         # A definition no candidate lists is left out so the plugin config
         # says exactly what is in force; None keeps every definition.

@@ -129,6 +129,7 @@ class FallbackPlugin(RoutePlugin):
         # CR name** and is updated in place: an upgrade rewrites the spec
         # through the same diff path instead of leaving a stale filter
         # next to a new one.
+        from gpustack.routes.plugins.lb.config import lb_policy_from_meta
         from gpustack.routes.plugins.lb.reconciler import route_lb_enabled
 
         if not ctx.event_is_delete and await route_lb_enabled(
@@ -145,12 +146,17 @@ class FallbackPlugin(RoutePlugin):
                 included_generic_route=False,
                 included_proxy_route=ctx.model_route.generic_proxy,
             )
+            # plugins.lb.max_retries rides the redirect filter, not the wasm
+            # config: it budgets the re-selection passes this very variant
+            # performs, and only the filter can see it.
+            policy = lb_policy_from_meta(ctx.model_route.meta)
             await mcp_handler.ensure_fallback_filter(
                 event_type=EventType.UPDATED,
                 ingress_name=ctx.ingress_name,
                 namespace=ctx.cfg.get_namespace(),
                 networking_istio_api=ctx.istio_networking_api,
                 lb_reselect=True,
+                max_internal_redirects=policy.max_retries if policy else None,
             )
             return
 

@@ -243,6 +243,21 @@ class TestFallbackIngressAndFilter:
         (filter_call,) = filter_calls
         assert filter_call["event_type"] == EventType.UPDATED
         assert filter_call["lb_reselect"] is True
+        # No plugins.lb.max_retries on the route: the deployment default.
+        assert filter_call["max_internal_redirects"] is None
+
+    @pytest.mark.asyncio
+    async def test_lb_redirect_budget_comes_from_policy(self, monkeypatch):
+        # plugins.lb.max_retries is an EnvoyFilter knob: it reaches the
+        # redirect filter the LB re-selection variant renders, never the
+        # wasm config.
+        route, target = _route(fallback_codes=["5xx"])
+        route.meta = {"lb": {"max_retries": 3}}
+        ctx = _Ctx(route)
+        _, filter_calls = await _run(monkeypatch, [target], ctx, lb_enabled=True)
+        (filter_call,) = filter_calls
+        assert filter_call["lb_reselect"] is True
+        assert filter_call["max_internal_redirects"] == 3
 
     @pytest.mark.asyncio
     async def test_no_fallback_target_tears_down(self, monkeypatch):

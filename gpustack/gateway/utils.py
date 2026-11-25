@@ -1725,6 +1725,7 @@ async def ensure_fallback_filter(
     namespace: str,
     networking_istio_api: NetworkingIstioIoV1Alpha3Api,
     lb_reselect: bool = False,
+    max_internal_redirects: Optional[int] = None,
 ):
     """Ensure the per-route fallback redirect EnvoyFilter.
 
@@ -1734,6 +1735,9 @@ async def ensure_fallback_filter(
     steer). Keeping the legacy CR name means an upgrade updates the filter
     in place through the same spec-diff path, rather than creating a new
     CR next to a stale one.
+
+    ``max_internal_redirects`` is the re-selection budget for the route
+    (plugins.lb.max_retries); None keeps the deployment default.
     """
     if event_type == EventType.DELETED:
         await cleanup_fallback_filters(
@@ -1770,6 +1774,7 @@ async def ensure_fallback_filter(
             }
         ),
         include_response_headers=not lb_reselect,
+        max_internal_redirects=max_internal_redirects,
     )
     if existing_filter is None:
         await networking_istio_api.create_envoyfilter(

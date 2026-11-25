@@ -145,6 +145,15 @@ class LBPolicyConfig(BaseModel):
     """Body buffer ceiling shared by the lb plugin and any body-reading
     capability plugin; they must be configured together."""
 
+    max_retries: Optional[int] = Field(default=None, ge=1, le=100)
+    """Re-selection passes a failing request may take before the client
+    gets the last response -- the redirect filter's max_internal_redirects.
+    None keeps the deployment default of 10. The floor is 1 because the
+    gateway treats 0 as 1 (measured); re-selection is disabled by removing
+    the redirect filter, not by a budget. An EnvoyFilter knob rendered by
+    the fallback plugin's redirect filter, deliberately not part of
+    to_gateway_rule: that carries only what the wasm plugin reads."""
+
     groups: Optional[List[LBGroupConfig]] = Field(default=None)
     """Route-level group definitions, in first-match order. A target joins a
     group by listing its name (``ModelRouteTarget.groups``). The reconciler
