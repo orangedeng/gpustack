@@ -220,7 +220,9 @@ class NetworkingIstioIoV1Alpha3Api:
 
 
 # The redirect budget every route gets unless plugins.lb.max_retries says
-# otherwise. Historically the only bound on re-selection; now a backstop.
+# otherwise. A backstop: the LB plugin's own rejection is what normally ends
+# re-selection, and the budget bounds the loop when upstreams keep answering
+# with redirectable statuses.
 DEFAULT_MAX_INTERNAL_REDIRECTS = 10
 
 # Response header the LB plugin sets on its OWN rejection: "this request is
