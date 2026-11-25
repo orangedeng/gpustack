@@ -68,6 +68,25 @@ Settings:
 
 See [Routing with LB Policies](../tutorials/routing-with-lb-policies.md) for an end-to-end example routing between a small and a large model.
 
+### Target Groups
+
+Target groups narrow a route's candidate pool per request before weights or policy plugins apply. Each target carries a `groups` list of group names, and the route's LB plugin config defines those groups under `plugins.lb.groups` as an ordered list of `{name, match}` entries:
+
+- `name` — the selector targets join by; lowercase DNS-label style (`a-z`, `0-9`, `-`, starting with a letter, up to 63 characters), unique on the route.
+- `match` — conditions AND-ed together; the first group whose conditions all hold wins, and only the targets listing its name remain candidates. Conditions:
+    - `headers[]` — request header `name` with exactly one of `exact` or `prefix`.
+    - `model` — the requested model name: an exact name, a `prefix*` pattern, or `*`.
+    - `context_length` — request body length in bytes within `min` / `max`. A bound that cannot be measured never matches, so the request stays on the full pool.
+    - An empty `match` is a catch-all: every request narrows to the group's members.
+
+A request that matches no group is served by the full candidate pool, grouped or not. A target can belong to several groups. Fallback targets never take part in groups — they answer only on their `fallback_status_codes`, whatever group matched.
+
+Names are resolved when the route is rendered: a target listing a name the route does not define stays on the full pool only, and a definition no target references is dropped (with a warning in the server log). Typical uses are pinning a class of traffic (a tenant header, a long-context request) to specific targets while everything else keeps the weighted split.
+
+### Re-selection Budget
+
+When a target fails with a redirectable status, the fallback plugin re-enters the route so the LB plugin can pick another candidate. `plugins.lb.max_retries` bounds how many such passes one request may take: the default is 10, the minimum is 1 (the gateway treats 0 as 1). Every candidate that is allowed for the request — after groups, weights, and health — can be tried within the budget; once it is spent, the client receives the last response.
+
 Fallback targets (`fallback_status_codes`) are handled by the separate fallback plugin and do not participate in LB candidate selection. A route can combine LB candidate splitting with fallback targets for disaster recovery.
 
 ## Authorize Route Access
