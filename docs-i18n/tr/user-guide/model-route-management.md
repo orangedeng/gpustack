@@ -72,6 +72,25 @@ Ayarlar:
 
 Küçük ve büyük bir model arasında uçtan uca bir yönlendirme örneği için [LB Politikalarıyla Yönlendirme](../tutorials/routing-with-lb-policies.md) konusuna bakın.
 
+### Hedef Grupları { #target-groups }
+
+Hedef grupları, ağırlıklar veya ilke eklentileri uygulanmadan önce her istek için rotanın aday havuzunu daraltır. Her hedef, grup adlarından oluşan bir `groups` listesi taşır; rotanın LB eklentisi yapılandırması bu grupları `plugins.lb.groups` altında sıralı bir `{name, match}` girdi listesi olarak tanımlar:
+
+- `name` — hedeflerin katılmak için kullandığı seçici; küçük harf DNS etiketi stili (`a-z`, `0-9`, `-`, harfle başlar, en fazla 63 karakter), rota içinde benzersizdir.
+- `match` — birlikte VE'lenen koşullar; tüm koşulları sağlayan ilk grup kazanır ve yalnızca adını listeleyen hedefler aday olarak kalır. Koşullar:
+    - `headers[]` — `exact` veya `prefix` seçeneklerinden tam olarak biriyle istek başlığı `name`.
+    - `model` — istenen model adı: tam bir ad, `prefix*` deseni veya `*`.
+    - `context_length` — istek gövdesinin bayt cinsinden uzunluğu `min` / `max` aralığında. Ölçülemeyen bir sınır hiçbir zaman eşleşmez; bu durumda istek tam havuzda kalır.
+    - Boş bir `match` her şeyle eşleşir: her istek grubun üyelerine daraltılır.
+
+Hiçbir grupla eşleşmeyen istek, gruplu olsun veya olmasın tam aday havuzu tarafından karşılanır. Bir hedef birden fazla gruba ait olabilir. Yedek hedefler hiçbir zaman gruplara katılmaz — hangi grup eşleşmiş olursa olsun yalnızca kendi `fallback_status_codes` değerlerine göre yanıt verirler.
+
+Adlar rota işlenirken çözülür: rotanın tanımlamadığı bir adı listeleyen hedef yalnızca tam havuzda kalır ve hiçbir hedefin listelemediği bir tanım bırakılır (sunucu günlüğünde bir uyarıyla). Tipik kullanımlar, bir trafik sınıfını (bir kiracı başlığı, uzun bağlam isteği) belirli hedeflere sabitlemek ve geri kalan her şeyin ağırlıklı dağılımı korumasını sağlamaktır.
+
+### Yeniden Seçim Bütçesi { #re-selection-budget }
+
+Bir hedef yönlendirilebilir bir durum koduyla başarısız olduğunda, yedekleme eklentisi isteği rotaya yeniden sokar ve LB eklentisi başka bir aday seçer. `plugins.lb.max_retries`, bir isteğin bu geçişlerden kaç kez yapabileceğini sınırlar: varsayılan 10, en az 1'dir (ağ geçidi 0'ı 1 olarak ele alır). Gruplar, ağırlıklar ve sağlık durumundan sonra istek için izin verilen her aday bütçe içinde denenebilir; bütçe tükendiğinde istemci son yanıtı alır.
+
 Yedek hedefler (`fallback_status_codes`) ayrı bir yedekleme eklentisi tarafından işlenir ve LB adayı seçimine katılmaz. Bir rota, LB adayları arasındaki trafik dağıtımını olağanüstü durum kurtarma için yedek hedeflerle birleştirebilir.
 
 ## Rota Erişimini Yetkilendir { #authorize-route-access }
