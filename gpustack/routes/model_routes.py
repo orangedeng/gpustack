@@ -1314,6 +1314,7 @@ async def update_model_route_targets(
             "provider_id",
             "fallback_status_codes",
             "max_running_requests",
+            "groups",
         }
         # Dump every compare field with its real value (including None) so the
         # before/after dicts compare symmetrically; ``exclude_none`` would hide

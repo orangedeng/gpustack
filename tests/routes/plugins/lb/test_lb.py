@@ -1,3 +1,7 @@
+import logging
+
+from pydantic import ValidationError
+
 from gpustack.gateway.client.extensions_higress_io_v1_api import (
     WasmPluginMatchRule,
     WasmPluginSpec,
@@ -12,6 +16,11 @@ from gpustack.routes.plugins.lb.reconciler import (
     cluster_header_envoy_filter,
     envoy_filter_name,
     sync_model_route_lb,
+)
+from gpustack.schemas.model_routes import (
+    ModelRoute,
+    ModelRouteTarget,
+    TargetStateEnum,
 )
 
 
@@ -43,6 +52,82 @@ class TestLBPolicyConfig:
 
 
 class TestBuildCandidate:
+    @pytest.mark.parametrize(
+        "bad_name", ["Vip", "1vip", "-vip", "vip_", "vi p", "a" * 64, ""]
+    )
+    def test_group_name_shape_enforced(self, bad_name):
+        # The name is the selector targets list, so both sides validate
+        # against one DNS-label style pattern.
+        with pytest.raises(ValidationError):
+            LBPolicyConfig.model_validate({"groups": [{"name": bad_name}]})
+
+    def test_duplicate_group_names_rejected(self):
+        # The plugin treats a duplicate as a silent in-place override; the
+        # API refuses it instead so the writer sees the conflict.
+        with pytest.raises(ValidationError):
+            LBPolicyConfig.model_validate(
+                {"groups": [{"name": "vip"}, {"name": "vip"}]}
+            )
+
+    @pytest.mark.parametrize(
+        "match",
+        [
+            {"headers": [{"name": "x"}]},
+            {"headers": [{"name": "x", "exact": "a", "prefix": "b"}]},
+            {"context_length": {"min": 10, "max": 5}},
+            {"context_length": {"min": -1}},
+        ],
+    )
+    def test_group_match_rejects_malformed_conditions(self, match):
+        with pytest.raises(ValidationError):
+            LBPolicyConfig.model_validate({"groups": [{"name": "g", "match": match}]})
+
+    def test_groups_render_in_gateway_shape(self):
+        config = LBPolicyConfig.model_validate(
+            {
+                "groups": [
+                    {
+                        "name": "vip",
+                        "match": {
+                            "headers": [{"name": "x-api-key", "prefix": "sk-vip-*"}],
+                            "model": "deepseek-r1*",
+                            "context_length": {"min": 65536},
+                        },
+                    },
+                    {"name": "catch-all"},
+                ]
+            }
+        )
+        # contextLength is lowerCamel on the wire; an empty match renders
+        # as {} (the plugin's catch-all); order is preserved (first match
+        # wins).
+        assert config.to_gateway_rule()["groups"] == [
+            {
+                "name": "vip",
+                "match": {
+                    "headers": [{"name": "x-api-key", "prefix": "sk-vip-*"}],
+                    "model": "deepseek-r1*",
+                    "contextLength": {"min": 65536},
+                },
+            },
+            {"name": "catch-all", "match": {}},
+        ]
+
+    def test_no_groups_renders_no_key(self):
+        assert "groups" not in LBPolicyConfig.model_validate({}).to_gateway_rule()
+
+    def test_keep_groups_narrows_definitions(self):
+        # A definition no candidate lists is left out so the plugin config
+        # says exactly what is in force; None keeps every definition.
+        config = LBPolicyConfig.model_validate(
+            {"groups": [{"name": "vip"}, {"name": "ghost"}]}
+        )
+        rendered = config.to_gateway_rule(keep_groups={"vip"})["groups"]
+        assert [group["name"] for group in rendered] == ["vip"]
+        assert "groups" not in config.to_gateway_rule(keep_groups=set())
+        assert len(config.to_gateway_rule()["groups"]) == 2
+        assert config.group_names() == {"vip", "ghost"}
+
     def test_weight_omitted_when_unset_or_zero(self):
         # weight presence is the weighted-dice vs capability-scoring
         # switch; 0 means "unset" here, matching the column default.
@@ -255,14 +340,98 @@ class TestRenderRoute:
         assert "2" in mappers
 
 
+class TestRenderTargetGroups:
+    """A target's ``groups`` ride its candidates. Only names the route
+    defines reach the plugin — it rejects the whole matchRule on an
+    unknown name — so a dangling membership is dropped with a warning
+    instead of taking the route's LB down."""
+
+    def _render(self, route, targets):
+        import asyncio
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        from gpustack.routes.plugins.lb import reconciler
+        from gpustack.routes.plugins.lb.reconciler import render_route
+
+        def _registry(name):
+            return SimpleNamespace(port=80, get_service_name=lambda: name)
+
+        async def destinations(session, target):
+            return [(1, f"m{target.id}", _registry(f"model-{target.id}.static"))]
+
+        async def shim(cls, session, field=None, value=None, _targets=targets):
+            return _targets
+
+        with (
+            patch.object(ModelRouteTarget, "all_by_field", classmethod(shim)),
+            patch.object(reconciler, "_destinations_for_target", destinations),
+        ):
+            return asyncio.run(render_route(None, route))
+
+    @staticmethod
+    def _target(id, weight=100, groups=None):
+        return ModelRouteTarget(
+            id=id,
+            name=f"t{id}",
+            route_name="r",
+            route_id=1,
+            weight=weight,
+            state=TargetStateEnum.ACTIVE,
+            groups=groups,
+        )
+
+    def test_target_groups_ride_the_candidate(self):
+        route = ModelRoute(
+            id=1,
+            name="r",
+            targets=0,
+            ready_targets=0,
+            meta={"lb": {"groups": [{"name": "vip"}, {"name": "long"}]}},
+        )
+        targets = [
+            self._target(1, 50, groups=["vip", "long"]),
+            self._target(2, 50),
+        ]
+        candidates, _ = self._render(route, targets)
+        by_id = {candidate["targetId"]: candidate for candidate in candidates}
+        assert by_id["1"]["groups"] == ["vip", "long"]
+        # Absent means "in no group"; an empty list is not rendered.
+        assert "groups" not in by_id["2"]
+
+    def test_dangling_target_group_dropped_with_warning(self, caplog):
+        route = ModelRoute(
+            id=1,
+            name="r",
+            targets=0,
+            ready_targets=0,
+            meta={"lb": {"groups": [{"name": "vip"}]}},
+        )
+        targets = [self._target(1, groups=["vip", "ghost"])]
+        with caplog.at_level(
+            logging.WARNING, logger="gpustack.routes.plugins.lb.reconciler"
+        ):
+            candidates, _ = self._render(route, targets)
+        assert candidates[0]["groups"] == ["vip"]
+        assert "ghost" in caplog.text
+
+    def test_memberships_without_definitions_are_all_dropped(self):
+        # A route that defines no groups keeps serving: the memberships
+        # are ignored (with a warning), never rendered for the plugin to
+        # reject.
+        route = ModelRoute(id=1, name="r", targets=0, ready_targets=0)
+        candidates, _ = self._render(route, [self._target(1, groups=["vip"])])
+        assert "groups" not in candidates[0]
+
+
 class TestSyncModelRouteLb:
     """The LB matchRule is declared on the collector, not written
     directly: one declaration for the shared CR (upsert when candidates
     render, strip otherwise), the EnvoyFilter written directly."""
 
     def _run(
-        self, monkeypatch, rendered, meta=None, delete=False
-    ):
+        self, monkeypatch, rendered, meta=None, delete=False, candidates=None
+    ) -> None:
         import asyncio
 
         from gpustack.routes.plugins.artifacts import RouteArtifactCollector
@@ -288,7 +457,12 @@ class TestSyncModelRouteLb:
             return route
 
         async def fake_render(session, route):
-            return ([{"cluster": "c"}], {"10": {"*": "m"}}) if rendered else None
+            if not rendered:
+                return None
+            return (
+                candidates if candidates is not None else [{"cluster": "c"}],
+                {"10": {"*": "m"}},
+            )
 
         async def fake_filter(namespace, ingress_name, istio_networking_api, present):
             envoy_filter_present.append(present)
@@ -351,6 +525,29 @@ class TestSyncModelRouteLb:
         assert config["candidates"] == [{"cluster": "c"}]
         assert config["health"] == {"unhealthyThreshold": 3}
         assert config["reject"] == {"status": 503, "message": "busy"}
+
+    def test_unreferenced_group_definition_not_rendered(self, monkeypatch, caplog):
+        # The reconciler sees which names the rendered candidates list; a
+        # definition nothing joins is dropped so the plugin config says
+        # exactly what is in force, and the log names it.
+        collector, _ = self._run(
+            monkeypatch,
+            rendered=True,
+            meta={"lb": {"groups": [{"name": "vip"}, {"name": "ghost"}]}},
+            candidates=[{"cluster": "c", "groups": ["vip"]}],
+        )
+        config = self._updates(collector)[0].rules[0].config
+        assert [group["name"] for group in config["groups"]] == ["vip"]
+        assert "ghost" in caplog.text
+
+    def test_no_referenced_group_renders_no_groups_key(self, monkeypatch):
+        collector, _ = self._run(
+            monkeypatch,
+            rendered=True,
+            meta={"lb": {"groups": [{"name": "vip"}]}},
+            candidates=[{"cluster": "c"}],
+        )
+        assert "groups" not in self._updates(collector)[0].rules[0].config
 
     def test_unusable_route_declares_strip(self, monkeypatch):
         collector, filters = self._run(monkeypatch, rendered=False)

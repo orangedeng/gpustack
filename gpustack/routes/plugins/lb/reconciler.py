@@ -22,7 +22,7 @@ semantics, so an exact string is the whole story.
 """
 
 import logging
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 from kubernetes_asyncio.client import ApiException
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -79,6 +79,7 @@ def _build_candidate(
     weight: Optional[int],
     max_running_requests: Optional[int],
     fallback: bool = False,
+    groups: Optional[List[str]] = None,
 ) -> Dict[str, Any]:
     candidate: Dict[str, Any] = {
         "cluster": cluster,
@@ -97,7 +98,37 @@ def _build_candidate(
     # re-selection pass has exhausted the main tier.
     if fallback:
         candidate["fallback"] = True
+    # Membership names: a matched group narrows to the candidates listing
+    # it. Omitted when empty — absent already means "in no group".
+    if groups:
+        candidate["groups"] = list(groups)
     return candidate
+
+
+def _target_groups(
+    target: ModelRouteTarget, defined: Set[str], route_id: int
+) -> List[str]:
+    """The target's group names that the route actually defines. The
+    gateway plugin rejects the whole matchRule when a candidate names an
+    unknown group, so a dangling name is dropped here instead of rendered:
+    the route keeps serving and the log says what was ignored. Dangling
+    happens when a target's groups and the route's definitions are
+    edited independently; neither side can be validated against the
+    other at write time without going stale."""
+    wanted = list(target.groups or [])
+    if not wanted:
+        return []
+    kept = [name for name in wanted if name in defined]
+    dropped = [name for name in wanted if name not in defined]
+    if dropped:
+        logger.warning(
+            "Route %s: target %s lists LB group(s) %s that the route does not "
+            "define under plugins.lb.groups; dropped from its candidates",
+            route_id,
+            target.id,
+            ", ".join(repr(name) for name in dropped),
+        )
+    return kept
 
 
 async def _destinations_for_target(
@@ -159,23 +190,34 @@ async def render_route(
     some targets weighted and some not leave the latter's semantics
     dangling, so LB is refused for the route rather than guessed.
 
-    Fallback targets (``fallback_status_codes`` set) are not candidates:
-    their traffic arrives via Envoy's fallback ingress, never through
-    candidate selection, and their weight column means nothing for the
-    split — including them would drag every weighted route into the
-    mixed-weights refusal."""
+    Fallback targets (``fallback_status_codes`` set) render as fallback-tier
+    candidates: ``fallback: true`` and no weight, so the gateway plugin keeps
+    them out of normal selection and only drains to them once the main tier
+    is exhausted. They sit outside the weighted main pool, so the
+    mixed-weights check runs over the main tier alone.
+
+    A target's ``groups`` are membership names in the route's group
+    definitions (``meta["lb"]["groups"]``). Only names the route defines
+    reach the candidates (see ``_target_groups``); definitions nothing
+    joins are dropped by the caller, which sees the rendered set."""
     targets: List[ModelRouteTarget] = await ModelRouteTarget.all_by_field(
         session, "route_id", route.id
     )
+    policy = lb_policy_from_meta(route.meta)
+    defined_groups = policy.group_names() if policy is not None else set()
     # Fallback-declared targets render as fallback-tier candidates (the
     # gateway plugin selects them only when a failure re-selection pass
     # exhausts the main tier); the weighted main pool excludes them, so
     # the mixed-weights check runs over the main tier alone.
-    main_targets = [t for t in targets if t.deleted_at is None and not _is_fallback_target(t)]
+    main_targets = [
+        t for t in targets if t.deleted_at is None and not _is_fallback_target(t)
+    ]
     fallback_targets = [
         t
         for t in targets
-        if t.deleted_at is None and _is_fallback_target(t) and t.state == TargetStateEnum.ACTIVE
+        if t.deleted_at is None
+        and _is_fallback_target(t)
+        and t.state == TargetStateEnum.ACTIVE
     ]
     weighted = [t for t in main_targets if t.weight and t.weight > 0]
     if weighted and len(weighted) != len(main_targets):
@@ -222,6 +264,7 @@ async def render_route(
         # Provider targets have no instances and no engine metrics;
         # the plugin skips instance selection for kind: provider.
         kind = "provider" if target.provider_id is not None else "instance"
+        groups = _target_groups(target, defined_groups, route.id)
         for _, model_name, registry in registries:
             candidates.append(
                 _build_candidate(
@@ -232,6 +275,7 @@ async def render_route(
                     per_endpoint_weight,
                     target.max_running_requests,
                     fallback=_is_fallback_target(target),
+                    groups=groups,
                 )
             )
         # The main-path rewrite rides the LB selection: each candidate
@@ -245,7 +289,9 @@ async def render_route(
     return candidates, model_mappers
 
 
-def cluster_header_envoy_filter(name: str, namespace: str, route_name: str) -> EnvoyFilter:
+def cluster_header_envoy_filter(
+    name: str, namespace: str, route_name: str
+) -> EnvoyFilter:
     return EnvoyFilter(
         metadata={
             "name": name,
@@ -355,7 +401,11 @@ async def sync_model_route_lb(
         # extras (capabilities, health overrides), and
         # ``enabled: false`` is the single opt-out.
         if policy_config is None or policy_config.enabled:
-            rendered = await render_route(session, model_route)
+            # Render from the fresh row too: the group definitions it
+            # filters target memberships against ride route.meta, and an
+            # event object predating the latest meta write would filter
+            # against a stale group set.
+            rendered = await render_route(session, fresh_route or model_route)
             if rendered is not None:
                 candidates, model_mappers = rendered
                 rule_config = {
@@ -367,7 +417,25 @@ async def sync_model_route_lb(
                     # matchRule config overrides the CR defaultConfig,
                     # so health/reject/maxBodyBytes take effect per
                     # route without a deployment-level precedence rule
-                    rule_config.update(policy_config.to_gateway_rule())
+                    used_groups = {
+                        name
+                        for candidate in candidates
+                        for name in candidate.get("groups", ())
+                    }
+                    # A definition no candidate lists selects nothing;
+                    # it is left out rather than rendered as a no-op so
+                    # the plugin's config says exactly what is in force.
+                    for group in policy_config.groups or []:
+                        if group.name not in used_groups:
+                            logger.warning(
+                                "Route %s: LB group %r is defined but no target "
+                                "lists it; not rendered",
+                                model_route.id,
+                                group.name,
+                            )
+                    rule_config.update(
+                        policy_config.to_gateway_rule(keep_groups=used_groups)
+                    )
 
     collector.set_rules(
         cr_name=CONTEXT_CR_NAME,

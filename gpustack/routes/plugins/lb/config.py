@@ -9,9 +9,11 @@ as-is, so a name drift between the two sides is a silent behavior gap —
 keep them in step.
 """
 
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional, Set
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator, model_validator
+
+from gpustack.schemas.model_routes import lb_group_name_pattern
 
 # Capability plugin names as they appear in the gateway framework
 # (gpustack-lb-least-load, gpustack-lb-session-affinity, the enterprise
@@ -52,6 +54,85 @@ class LBRejectConfig(BaseModel):
     message: str = Field(default="no healthy model instance available", max_length=255)
 
 
+class LBGroupHeaderMatch(BaseModel):
+    """One header condition on a group. Exactly one of exact / prefix,
+    mirroring the gateway plugin's own check: both set is ambiguous,
+    neither set matches nothing."""
+
+    name: str = Field(min_length=1, max_length=256)
+    exact: Optional[str] = None
+    prefix: Optional[str] = None
+
+    @model_validator(mode="after")
+    def exactly_one_matcher(self):
+        has_exact = self.exact not in (None, "")
+        has_prefix = self.prefix not in (None, "")
+        if has_exact == has_prefix:
+            raise ValueError("exactly one of exact / prefix must be set")
+        return self
+
+    def to_gateway(self) -> Dict[str, Any]:
+        out: Dict[str, Any] = {"name": self.name}
+        if self.exact:
+            out["exact"] = self.exact
+        else:
+            # The plugin strips a trailing '*' itself; the writer's value
+            # is passed verbatim rather than second-guessed here.
+            out["prefix"] = self.prefix
+        return out
+
+
+class LBGroupContextLength(BaseModel):
+    """Request body length bounds in bytes. A bound with no measurement
+    available never matches, so the request stays on the full pool."""
+
+    min: Optional[int] = Field(default=None, ge=0)
+    max: Optional[int] = Field(default=None, ge=0)
+
+    @model_validator(mode="after")
+    def min_not_above_max(self):
+        if self.min is not None and self.max is not None and self.min > self.max:
+            raise ValueError("context_length.min must not be greater than max")
+        return self
+
+    def to_gateway(self) -> Dict[str, Any]:
+        return self.model_dump(exclude_none=True)
+
+
+class LBGroupMatch(BaseModel):
+    """A group's conditions, AND-ed together. An empty match is a
+    catch-all that narrows every request to the group's members."""
+
+    headers: List[LBGroupHeaderMatch] = Field(default_factory=list)
+    model: Optional[str] = Field(default=None, max_length=256)
+    """model-mapper pattern syntax: exact, ``prefix*`` or ``*``."""
+    context_length: Optional[LBGroupContextLength] = None
+
+    def to_gateway(self) -> Dict[str, Any]:
+        out: Dict[str, Any] = {}
+        if self.headers:
+            out["headers"] = [h.to_gateway() for h in self.headers]
+        if self.model:
+            out["model"] = self.model
+        if self.context_length is not None:
+            bounds = self.context_length.to_gateway()
+            if bounds:
+                out["contextLength"] = bounds
+        return out
+
+
+class LBGroupConfig(BaseModel):
+    """A named matcher: the group narrows to the targets whose ``groups``
+    list its name. The name is the selector — there is no separate field —
+    so it follows the same shape rule as the target-side names."""
+
+    name: str = Field(pattern=lb_group_name_pattern)
+    match: LBGroupMatch = Field(default_factory=LBGroupMatch)
+
+    def to_gateway(self) -> Dict[str, Any]:
+        return {"name": self.name, "match": self.match.to_gateway()}
+
+
 class LBPolicyConfig(BaseModel):
     enabled: bool = True
     """Row presence stores the configuration; ``enabled`` is the switch
@@ -64,19 +145,45 @@ class LBPolicyConfig(BaseModel):
     """Body buffer ceiling shared by the lb plugin and any body-reading
     capability plugin; they must be configured together."""
 
-    def to_gateway_rule(self) -> Dict[str, Any]:
+    groups: Optional[List[LBGroupConfig]] = Field(default=None)
+    """Route-level group definitions, in first-match order. A target joins a
+    group by listing its name (``ModelRouteTarget.groups``). The reconciler
+    renders only the groups some target actually lists — an unreferenced
+    definition selects nothing and is dropped with a warning."""
+
+    @field_validator("groups")
+    @classmethod
+    def group_names_unique(cls, v):
+        if v is None:
+            return v
+        seen: Set[str] = set()
+        for group in v:
+            if group.name in seen:
+                raise ValueError(f"duplicate LB group name: {group.name}")
+            seen.add(group.name)
+        return v
+
+    def group_names(self) -> Set[str]:
+        return {group.name for group in self.groups or []}
+
+    def to_gateway_rule(self, keep_groups: Optional[Set[str]] = None) -> Dict[str, Any]:
         """The policy knobs for a route's matchRule config — health
         windows (only the ones actually set; an absent key keeps the
-        plugin's compiled-in default), the reject response, and the
-        shared body-buffer ceiling. Rendered into the per-route rule by
-        the reconciler (a Higress matchRule config overrides the CR's
-        defaultConfig), so each route's ``plugins.lb`` knobs take
-        effect on that route alone. The shared state backend is
+        plugin's compiled-in default), the reject response, the shared
+        body-buffer ceiling, and the group definitions. Rendered into the
+        per-route rule by the reconciler (a Higress matchRule config
+        overrides the CR's defaultConfig), so each route's ``plugins.lb``
+        knobs take effect on that route alone. The shared state backend is
         deliberately not here: redis is deployment-level only
         (``--redis-url`` / GPUSTACK_REDIS_URL, rendered onto both
         gateway CRs by lb/gateway.py), because the plugin requires it
         on both roles at once and a per-route override cannot satisfy
-        that. ``mode`` is role-level, never per-route."""
+        that. ``mode`` is role-level, never per-route.
+
+        ``keep_groups`` narrows the rendered definitions to the names in
+        the set; None renders all of them. The caller passes the names the
+        rendered candidates actually list, so a definition nothing joins
+        never reaches the plugin."""
         config: Dict[str, Any] = {}
         health = self.health.to_gateway()
         if health:
@@ -84,6 +191,14 @@ class LBPolicyConfig(BaseModel):
         config["reject"] = self.reject.model_dump()
         if self.max_body_bytes is not None:
             config["maxBodyBytes"] = self.max_body_bytes
+        if self.groups:
+            groups = [
+                group.to_gateway()
+                for group in self.groups
+                if keep_groups is None or group.name in keep_groups
+            ]
+            if groups:
+                config["groups"] = groups
         return config
 
 

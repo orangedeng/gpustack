@@ -7851,6 +7851,7 @@ class ModelRouteTargetController:
             # the gateway candidates config, same as a weight or name edit
             "weight",
             "max_running_requests",
+            "groups",
             # The fallback path (fallback ingress, filter, mapper rules)
             # turns on and off with a target's fallback codes
             "fallback_status_codes",
