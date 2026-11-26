@@ -231,6 +231,9 @@ DEFAULT_MAX_INTERNAL_REDIRECTS = 10
 # values rather than matching "header present", because the TypedStruct path
 # this config travels drops the empty google_re2 message a presence regex
 # needs (the gateway NACKs it: "engine_type is required").
+# The plugin's third verdict, "pin_miss", belongs to video pins written by the
+# generic proxy router; a route gpustack renders never carries one, and that
+# verdict goes to the video work rather than here.
 LB_REJECTION_HEADER = "x-gpustack-lb-reject"
 LB_REJECTION_REASONS = ("no_candidate", "max_inflight")
 
