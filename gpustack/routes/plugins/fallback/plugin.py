@@ -125,11 +125,11 @@ class FallbackPlugin(RoutePlugin):
         # within its candidate pool (fallback-declared targets render as a
         # fallback tier there). The fallback ingress is reclaimed — it
         # would otherwise still match x-higress-fallback-from and steal the
-        # redirect — but the redirect filter itself stays on its **legacy
-        # CR name** and is updated in place: an upgrade rewrites the spec
-        # through the same diff path instead of leaving a stale filter
-        # next to a new one.
-        from gpustack.routes.plugins.lb.config import lb_policy_from_meta
+        # redirect. The redirect policy itself rides the LB reconciler's
+        # per-route EnvoyFilter (gpustack-lb-<route>, together with the
+        # cluster_header patch), so this plugin's legacy filter under the
+        # bare route name is removed: two filters patching one route would
+        # leave which custom_response wins undefined.
         from gpustack.routes.plugins.lb.reconciler import route_lb_enabled
 
         if not ctx.event_is_delete and await route_lb_enabled(
@@ -146,17 +146,14 @@ class FallbackPlugin(RoutePlugin):
                 included_generic_route=False,
                 included_proxy_route=ctx.model_route.generic_proxy,
             )
-            # plugins.lb.max_retries rides the redirect filter, not the wasm
-            # config: it budgets the re-selection passes this very variant
-            # performs, and only the filter can see it.
-            policy = lb_policy_from_meta(ctx.model_route.meta)
+            # The DELETED path clears every managed filter named after
+            # this route, which is exactly the legacy redirect filter; the
+            # LB filter is prefixed gpustack-lb- and does not match.
             await mcp_handler.ensure_fallback_filter(
-                event_type=EventType.UPDATED,
+                event_type=EventType.DELETED,
                 ingress_name=ctx.ingress_name,
                 namespace=ctx.cfg.get_namespace(),
                 networking_istio_api=ctx.istio_networking_api,
-                lb_reselect=True,
-                max_internal_redirects=policy.max_retries if policy else None,
             )
             return
 

@@ -13,7 +13,7 @@ from gpustack.routes.plugins.lb.config import LBPolicyConfig
 from gpustack.routes.plugins.lb.reconciler import (
     CONTEXT_CR_NAME,
     _build_candidate,
-    cluster_header_envoy_filter,
+    lb_route_envoy_filter,
     envoy_filter_name,
     sync_model_route_lb,
 )
@@ -480,8 +480,14 @@ class TestSyncModelRouteLb:
                 {"10": {"*": "m"}},
             )
 
-        async def fake_filter(namespace, ingress_name, istio_networking_api, present):
-            envoy_filter_present.append(present)
+        async def fake_filter(
+            namespace,
+            ingress_name,
+            istio_networking_api,
+            present,
+            max_internal_redirects=None,
+        ):
+            envoy_filter_present.append((present, max_internal_redirects))
 
         monkeypatch.setattr(rec.ModelRoute, "one_by_id", classmethod(fake_one_by_id))
         monkeypatch.setattr(rec, "render_route", fake_render)
@@ -521,7 +527,7 @@ class TestSyncModelRouteLb:
         assert updates[0].ingresses == ["ai-route-route-1.internal"]
         assert updates[0].rules[0].config["candidates"] == [{"cluster": "c"}]
         assert updates[0].create_base is None  # missing CR is not recreated
-        assert filters == [True]
+        assert filters == [(True, None)]
 
     def test_policy_knobs_ride_the_rendered_rule(self, monkeypatch):
         # health/reject/maxBodyBytes reach the gateway through the same
@@ -568,12 +574,12 @@ class TestSyncModelRouteLb:
     def test_unusable_route_declares_strip(self, monkeypatch):
         collector, filters = self._run(monkeypatch, rendered=False)
         assert self._updates(collector)[0].rules == []
-        assert filters == [False]
+        assert filters == [(False, None)]
 
     def test_delete_event_declares_strip(self, monkeypatch):
         collector, filters = self._run(monkeypatch, rendered=True, delete=True)
         assert self._updates(collector)[0].rules == []
-        assert filters == [False]
+        assert filters == [(False, None)]
 
     def test_disabled_policy_declares_strip(self, monkeypatch):
         collector, _ = self._run(
@@ -608,17 +614,73 @@ class TestSyncModelRouteLb:
 
 
 class TestEnvoyFilter:
+    # One filter per LB route, both patches addressed to that route: the
+    # cluster_header the plugin selects through, and the re-selection
+    # custom_response (the fallback plugin's legacy filter is removed, see
+    # its own tests).
     def test_names_and_shape(self):
         assert envoy_filter_name("ai-route-route-2.internal") == (
             "gpustack-lb-ai-route-route-2.internal"
         )
-        body = cluster_header_envoy_filter("n", "ns", "ai-route-route-2.internal")
-        patch = body.spec.configPatches[0]
-        route_match = patch.match.routeConfiguration.vhost.route
-        assert route_match.name == "ai-route-route-2.internal"
-        assert patch.patch.value == {
+        body = lb_route_envoy_filter("n", "ns", "ai-route-route-2.internal")
+        cluster_patch, redirect_patch = body.spec.configPatches
+        for patch in (cluster_patch, redirect_patch):
+            route_match = patch.match.routeConfiguration.vhost.route
+            assert route_match.name == "ai-route-route-2.internal"
+        assert cluster_patch.patch.value == {
             "route": {"cluster_header": "x-higress-target-cluster"}
         }
+        policy = redirect_patch.patch.value["typed_per_filter_config"][
+            "envoy.filters.http.custom_response"
+        ]["value"]["custom_response_matcher"]["matcher_list"]["matchers"][0]
+        action = policy["on_match"]["action"]["typed_config"]["value"]
+        # The LB variant: no response-side marker, the re-entry marker as a
+        # request header, the deployment default budget when unset.
+        assert action["max_internal_redirects"] == 10
+        assert action["request_headers_to_add"] == [
+            {
+                "append": False,
+                "header": {
+                    "key": "x-higress-fallback-from",
+                    "value": "ai-route-route-2.internal",
+                },
+            }
+        ]
+        assert action["only_redirect_upstream_code"] is False
+
+    def test_budget_reaches_the_redirect_policy(self):
+        from gpustack.routes.plugins.lb.reconciler import _ensure_envoy_filter
+
+        written = {}
+
+        class _Api:
+            async def create_envoyfilter(self, namespace, body):
+                written["body"] = body
+
+        import asyncio
+
+        asyncio.run(
+            _ensure_envoy_filter(
+                namespace="ns",
+                ingress_name="ai-route-route-2.internal",
+                istio_networking_api=_Api(),
+                present=True,
+                max_internal_redirects=3,
+            )
+        )
+        redirect_patch = written["body"].spec.configPatches[1]
+        action = redirect_patch.patch.value["typed_per_filter_config"][
+            "envoy.filters.http.custom_response"
+        ]["value"]["custom_response_matcher"]["matcher_list"]["matchers"][0][
+            "on_match"
+        ][
+            "action"
+        ][
+            "typed_config"
+        ][
+            "value"
+        ]
+        assert action["max_internal_redirects"] == 3
 
 
 class TestGatewayEntriesDegrade:

@@ -34,6 +34,7 @@ from gpustack.gateway.client.extensions_higress_io_v1_api import (
 from gpustack.gateway.client.networking_istio_io_v1alpha3_api import EnvoyFilter
 from gpustack.gateway.client.networking_istio_io_v1alpha3_api import (
     NetworkingIstioIoV1Alpha3Api,
+    get_4xx_5xx_fallback_value,
 )
 from gpustack.gateway.labels_annotations import managed_labels
 from gpustack.gateway.utils import DestinationTupleList, scale_weight
@@ -289,9 +290,30 @@ async def render_route(
     return candidates, model_mappers
 
 
-def cluster_header_envoy_filter(
-    name: str, namespace: str, route_name: str
+def lb_route_envoy_filter(
+    name: str,
+    namespace: str,
+    route_name: str,
+    max_internal_redirects: Optional[int] = None,
 ) -> EnvoyFilter:
+    """The one EnvoyFilter an LB route carries, both patches on its route:
+
+    - ``cluster_header``: the request header the wasm plugin names the
+      chosen cluster in, displacing Envoy's own weighted_clusters choice;
+    - the re-selection ``custom_response``: a 4xx/5xx (minus the plugin's
+      own rejections) re-enters the route so the plugin picks another
+      candidate. ``max_internal_redirects`` is only the safety valve here:
+      the plugin ends an exhausted request itself (its budgets ride the
+      matchRule), and the valve just has to stay above the longest chain
+      the plugin may legally walk. None keeps the deployment default.
+
+    One CR instead of two: both patches address the same route by exact
+    name, and the gateway cannot match a set of routes any other way, so a
+    per-route filter is the floor -- merging is what is left to save."""
+    route_match = {
+        "context": "GATEWAY",
+        "routeConfiguration": {"vhost": {"route": {"name": route_name}}},
+    }
     return EnvoyFilter(
         metadata={
             "name": name,
@@ -302,17 +324,32 @@ def cluster_header_envoy_filter(
             "configPatches": [
                 {
                     "applyTo": "HTTP_ROUTE",
-                    "match": {
-                        "context": "GATEWAY",
-                        "routeConfiguration": {
-                            "vhost": {"route": {"name": route_name}}
-                        },
-                    },
+                    "match": dict(route_match),
                     "patch": {
                         "operation": "MERGE",
                         "value": {"route": {"cluster_header": TARGET_CLUSTERS_HEADER}},
                     },
-                }
+                },
+                {
+                    "applyTo": "HTTP_ROUTE",
+                    "match": dict(route_match),
+                    "patch": {
+                        "operation": "MERGE",
+                        # The LB re-selection variant: no fallback-path
+                        # header (no fallback ingress to steer) and no
+                        # response-side marker (it leaked internal-redirect
+                        # state to clients). The x-higress-fallback-from
+                        # request header stays: ai-proxy reads its presence
+                        # to tell an internal-redirect re-entry from a first
+                        # hop.
+                        "value": get_4xx_5xx_fallback_value(
+                            route_name,
+                            extra_req_headers=None,
+                            include_response_headers=False,
+                            max_internal_redirects=max_internal_redirects,
+                        ),
+                    },
+                },
             ]
         },
     )
@@ -323,6 +360,7 @@ async def _ensure_envoy_filter(
     ingress_name: str,
     istio_networking_api: NetworkingIstioIoV1Alpha3Api,
     present: bool,
+    max_internal_redirects: Optional[int] = None,
 ) -> None:
     name = envoy_filter_name(ingress_name)
     if not present:
@@ -336,10 +374,11 @@ async def _ensure_envoy_filter(
                 raise
         return
 
-    body = cluster_header_envoy_filter(
+    body = lb_route_envoy_filter(
         name=name,
         namespace=namespace,
         route_name=ingress_name,
+        max_internal_redirects=max_internal_redirects,
     )
     try:
         await istio_networking_api.create_envoyfilter(namespace=namespace, body=body)

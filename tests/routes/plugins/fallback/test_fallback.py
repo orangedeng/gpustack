@@ -223,12 +223,12 @@ class TestFallbackIngressAndFilter:
         assert filter_call["ingress_name"] == "ai-route-route-1.internal"
 
     @pytest.mark.asyncio
-    async def test_lb_enabled_updates_filter_and_reclaims_ingress(self, monkeypatch):
+    async def test_lb_enabled_reclaims_ingress_and_legacy_filter(self, monkeypatch):
         # With LB active the redirected request re-enters the route and the
-        # LB plugin re-selects; the fallback ingress is torn down, but the
-        # redirect filter stays on its legacy CR name and is UPDATED in
-        # place (lb_reselect=True: no response-side marker, no
-        # fallback-path header).
+        # LB plugin re-selects; the fallback ingress is torn down, and so
+        # is this plugin's redirect filter under the bare route name -- the
+        # redirect policy rides the LB reconciler's per-route filter, and a
+        # second filter patching the same route would be ambiguous.
         from gpustack.server.bus import EventType
 
         route, target = _route(fallback_codes=["5xx"])
@@ -241,23 +241,8 @@ class TestFallbackIngressAndFilter:
         assert ingress["event_type"] == EventType.DELETED
         assert ingress["ingress_name"] == "ai-route-route-1.fallback.internal"
         (filter_call,) = filter_calls
-        assert filter_call["event_type"] == EventType.UPDATED
-        assert filter_call["lb_reselect"] is True
-        # No plugins.lb.max_retries on the route: the deployment default.
-        assert filter_call["max_internal_redirects"] is None
-
-    @pytest.mark.asyncio
-    async def test_lb_redirect_budget_comes_from_policy(self, monkeypatch):
-        # plugins.lb.max_retries is an EnvoyFilter knob: it reaches the
-        # redirect filter the LB re-selection variant renders, never the
-        # wasm config.
-        route, target = _route(fallback_codes=["5xx"])
-        route.meta = {"lb": {"max_retries": 3}}
-        ctx = _Ctx(route)
-        _, filter_calls = await _run(monkeypatch, [target], ctx, lb_enabled=True)
-        (filter_call,) = filter_calls
-        assert filter_call["lb_reselect"] is True
-        assert filter_call["max_internal_redirects"] == 3
+        assert filter_call["event_type"] == EventType.DELETED
+        assert filter_call["ingress_name"] == "ai-route-route-1.internal"
 
     @pytest.mark.asyncio
     async def test_no_fallback_target_tears_down(self, monkeypatch):

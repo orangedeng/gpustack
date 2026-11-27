@@ -1724,20 +1724,15 @@ async def ensure_fallback_filter(
     ingress_name: str,
     namespace: str,
     networking_istio_api: NetworkingIstioIoV1Alpha3Api,
-    lb_reselect: bool = False,
-    max_internal_redirects: Optional[int] = None,
 ):
-    """Ensure the per-route fallback redirect EnvoyFilter.
+    """Ensure the per-route fallback redirect EnvoyFilter of the legacy
+    (non-LB) fallback path, named after the route itself.
 
-    ``lb_reselect`` renders the **LB re-selection** variant on the same CR
-    name: no response-side marker (it leaked internal-redirect state to
-    clients) and no fallback-path header (there is no fallback ingress to
-    steer). Keeping the legacy CR name means an upgrade updates the filter
-    in place through the same spec-diff path, rather than creating a new
-    CR next to a stale one.
-
-    ``max_internal_redirects`` is the re-selection budget for the route
-    (plugins.lb.max_retries); None keeps the deployment default.
+    An LB route does not use it: its redirect policy rides the LB
+    reconciler's ``gpustack-lb-<route>`` filter, and the fallback plugin
+    calls this with ``DELETED`` to remove the legacy CR (the cleanup matches
+    every managed filter named after the route; the LB filter's prefix keeps
+    it out of that set).
     """
     if event_type == EventType.DELETED:
         await cleanup_fallback_filters(
@@ -1759,22 +1754,13 @@ async def ensure_fallback_filter(
             raise
     except Exception as e:
         raise e
-    # The LB re-selection variant drops the fallback-path header (there is
-    # no fallback ingress to steer on that path) and the response-side
-    # marker (client-visible leak).
     expected_filter = get_ingress_fallback_envoyfilter(
         ingress_name=ingress_name,
         namespace=namespace,
         labels={**managed_labels},
-        extra_req_headers=(
-            None
-            if lb_reselect
-            else {
-                gpustack_fallback_path_header: f'%REQ({gpustack_original_path_header.upper()})%'
-            }
-        ),
-        include_response_headers=not lb_reselect,
-        max_internal_redirects=max_internal_redirects,
+        extra_req_headers={
+            gpustack_fallback_path_header: f'%REQ({gpustack_original_path_header.upper()})%'
+        },
     )
     if existing_filter is None:
         await networking_istio_api.create_envoyfilter(
