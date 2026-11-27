@@ -85,10 +85,14 @@ Names are resolved when the route is rendered: a target listing a name the route
 
 ### Re-selection Budget
 
-When a target fails with a redirectable status, the fallback plugin re-enters the route so the LB plugin can pick another candidate. `plugins.lb.max_retries` bounds how many such passes one request may take: the default is 10, the minimum is 1 (the gateway treats 0 as 1). Every candidate that is allowed for the request — after groups, weights, and health — can be tried within the budget; once it is spent, the client receives the last response.
+When a target fails with a redirectable status, the request re-enters the route so the LB plugin can move it to a different target. Two budgets bound this, one per tier, and both default to 0 (no re-selection):
 
-Fallback targets (`fallback_status_codes`) are handled by the separate fallback plugin and do not participate in LB candidate selection. A route can combine LB candidate splitting with fallback targets for disaster recovery.
+- `plugins.lb.max_reselections`: how many times the request may be moved to another **main-tier** target.
+- `plugins.lb.fallback_max_reselections`: how many times it may be moved to another **fallback-tier** target after the first one.
 
+They count re-selections, not retries: a target is never dispatched twice, so a route with three targets stops at three attempts whatever the budget. With `max_reselections: 0` the first failure goes straight to the fallback tier, or to the LB plugin's 503 when the route has none; with `fallback_max_reselections: 0` the fallback tier's first target is the whole attempt. The two budgets are counted independently -- spending the main budget never decides whether a fallback target is reached. When both are spent the LB plugin answers with its `no_candidate` 503 on the spot, without further redirects.
+
+Fallback targets (`fallback_status_codes`) form the fallback tier of the route's LB candidate pool: they take no share of normal traffic and are entered only once the main tier is exhausted or its budget is spent.
 ## Authorize Route Access
 
 1. Go to `Routes` page.

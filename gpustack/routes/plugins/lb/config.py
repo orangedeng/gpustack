@@ -145,14 +145,22 @@ class LBPolicyConfig(BaseModel):
     """Body buffer ceiling shared by the lb plugin and any body-reading
     capability plugin; they must be configured together."""
 
-    max_retries: Optional[int] = Field(default=None, ge=1, le=100)
-    """Re-selection passes a failing request may take before the client
-    gets the last response -- the redirect filter's max_internal_redirects.
-    None keeps the deployment default of 10. The floor is 1 because the
-    gateway treats 0 as 1 (measured); re-selection is disabled by removing
-    the redirect filter, not by a budget. An EnvoyFilter knob rendered by
-    the fallback plugin's redirect filter, deliberately not part of
-    to_gateway_rule: that carries only what the wasm plugin reads."""
+    max_reselections: int = Field(default=0, ge=0, le=100)
+    """How many times a failing request may be moved to a DIFFERENT
+    main-tier target before it is answered. A re-selection count, not a
+    retry count: the plugin never dispatches the same target twice, so the
+    effective number is also bounded by the tier's size. 0 (the default)
+    disables main-tier re-selection: the first failure goes straight to the
+    fallback tier, or to the plugin's no-candidate 503 when the route has
+    none. Read by the plugin's context role, so it rides the matchRule
+    (to_gateway_rule)."""
+
+    fallback_max_reselections: int = Field(default=0, ge=0, le=100)
+    """The same budget for the fallback tier, counted independently of
+    the main tier: entering the fallback tier is not a re-selection of the
+    main tier, and spending the main budget never decides whether a
+    fallback target is reached. 0 (the default) makes the fallback tier's
+    first target the whole attempt."""
 
     groups: Optional[List[LBGroupConfig]] = Field(default=None)
     """Route-level group definitions, in first-match order. A target joins a
@@ -179,7 +187,8 @@ class LBPolicyConfig(BaseModel):
         """The policy knobs for a route's matchRule config — health
         windows (only the ones actually set; an absent key keeps the
         plugin's compiled-in default), the reject response, the shared
-        body-buffer ceiling, and the group definitions. Rendered into the
+        body-buffer ceiling, the two re-selection budgets, and the group
+        definitions. Rendered into the
         per-route rule by the reconciler (a Higress matchRule config
         overrides the CR's defaultConfig), so each route's ``plugins.lb``
         knobs take effect on that route alone. The shared state backend is
@@ -200,6 +209,11 @@ class LBPolicyConfig(BaseModel):
         config["reject"] = self.reject.model_dump()
         if self.max_body_bytes is not None:
             config["maxBodyBytes"] = self.max_body_bytes
+        # Always written, 0 included: the budgets decide routing, and a
+        # route's stored policy is what the UI shows -- omitting the default
+        # would leave the rule to the plugin's compiled-in value instead.
+        config["maxReselections"] = self.max_reselections
+        config["fallbackMaxReselections"] = self.fallback_max_reselections
         if self.groups:
             groups = [
                 group.to_gateway()

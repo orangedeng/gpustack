@@ -219,10 +219,10 @@ class NetworkingIstioIoV1Alpha3Api:
         )
 
 
-# The redirect budget every route gets unless plugins.lb.max_retries says
-# otherwise. A backstop: the LB plugin's own rejection is what normally ends
-# re-selection, and the budget bounds the loop when upstreams keep answering
-# with redirectable statuses.
+# The redirect budget a route gets when it carries no LB policy section.
+# A backstop only: the LB plugin ends an exhausted request itself (its
+# budgets ride the matchRule), and this bounds the loop when upstreams keep
+# answering with redirectable statuses.
 DEFAULT_MAX_INTERNAL_REDIRECTS = 10
 
 # Response header the LB plugin sets on its OWN rejection: "this request is
@@ -263,10 +263,10 @@ def get_4xx_5xx_fallback_value(
 
     redirect_policy = {
         "keep_original_response_code": False,
-        # A backstop against loops, not the mechanism: with
-        # only_redirect_upstream_code set, a dead end terminates on the
-        # plugin's first rejection and the number of passes is bounded by
-        # the pool. plugins.lb.max_retries overrides it per route.
+        # A backstop against loops, not the mechanism: a dead end
+        # terminates on the plugin's first rejection and the number of
+        # passes is bounded by the plugin's re-selection budgets. The LB
+        # reconciler sizes it per route as 1 + the two budgets.
         "max_internal_redirects": (
             DEFAULT_MAX_INTERNAL_REDIRECTS
             if max_internal_redirects is None

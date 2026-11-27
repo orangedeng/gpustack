@@ -89,10 +89,14 @@ GPUStack 提供模型路由管理能力。通过模型路由，可以实现模�
 
 ### 重选预算 { #re-selection-budget }
 
-当某个目标以可重定向的状态码失败时，回退插件让请求重新进入路由，由 LB 插件挑选另一个候选。`plugins.lb.max_retries` 限定单个请求可以这样进行的轮数：默认 10，最小为 1（网关把 0 视为 1）。在分组、权重和健康状态过滤之后，所有对该请求可用的候选都可以在预算内被尝试；预算用尽后，客户端收到最后一个响应。
+当某个目标以可重定向的状态码失败时，请求重新进入路由，由 LB 插件把请求转移到**另一个**目标。两层各有一个预算，默认都是 0（不重选）：
 
-回退目标（`fallback_status_codes`）由独立的回退插件处理，不参与 LB 候选目标选择。路由可以将 LB 候选目标的流量分配与回退目标结合，用于容灾。
+- `plugins.lb.max_reselections`：请求最多可以被转移到另一个**主层**目标多少次。
+- `plugins.lb.fallback_max_reselections`：进入 fallback 层后，最多可以再转移到另一个 **fallback 层**目标多少次。
 
+它们统计的是重选次数而不是重试次数：同一个目标永远不会被派发两次，因此有三个目标的路由无论预算多大都最多尝试三次。`max_reselections: 0` 表示首次失败后直接进入 fallback 层（路由没有 fallback 目标时则由 LB 插件直接返回 503）；`fallback_max_reselections: 0` 表示 fallback 层的第一个目标就是整次尝试。两层预算独立计算——主层预算是否用尽不影响能否到达 fallback 目标。两层都耗尽时，LB 插件当场返回 `no_candidate` 503，不再产生重定向。
+
+fallback 目标（`fallback_status_codes`）构成路由 LB 候选池的 fallback 层：它们不参与正常流量分配，只有在主层耗尽或其预算用尽后才会被进入。
 ## 授权路由访问 { #authorize-route-access }
 
 1. 进入 `Routes` 页面。

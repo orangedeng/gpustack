@@ -45,9 +45,15 @@ class TestLBPolicyConfig:
         assert rule["health"] == {"failOpen": False, "unhealthyThreshold": 3}
         assert rule["reject"] == {"status": 503, "message": "busy"}
         assert rule["maxBodyBytes"] == 4096
-        # an all-defaults policy contributes only the reject response
+        # an all-defaults policy contributes the reject response and the
+        # two re-selection budgets (written even at their default of 0)
         assert LBPolicyConfig.model_validate({}).to_gateway_rule() == {
-            "reject": {"status": 503, "message": "no healthy model instance available"}
+            "reject": {
+                "status": 503,
+                "message": "no healthy model instance available",
+            },
+            "maxReselections": 0,
+            "fallbackMaxReselections": 0,
         }
 
 
@@ -116,21 +122,82 @@ class TestBuildCandidate:
     def test_no_groups_renders_no_key(self):
         assert "groups" not in LBPolicyConfig.model_validate({}).to_gateway_rule()
 
-    @pytest.mark.parametrize("bad", [-1, 0, 101, 2.5])
-    def test_max_retries_bounds(self, bad):
-        # 0 is rejected on purpose: the gateway treats it as 1, so it would
-        # promise "no re-selection" and deliver one pass anyway.
-        with pytest.raises(ValidationError):
-            LBPolicyConfig.model_validate({"max_retries": bad})
+    # stored policy key -> the matchRule key the wasm plugin reads
+    KEYS = {
+        "max_reselections": "maxReselections",
+        "fallback_max_reselections": "fallbackMaxReselections",
+    }
 
-    def test_max_retries_is_not_a_wasm_knob(self):
-        # It budgets the redirect filter's re-selection passes; the wasm
-        # plugin never reads it, so to_gateway_rule must not carry it.
-        config = LBPolicyConfig.model_validate({"max_retries": 3})
-        assert config.max_retries == 3
-        assert "max_retries" not in config.to_gateway_rule()
-        assert "maxRetries" not in config.to_gateway_rule()
-        assert LBPolicyConfig.model_validate({}).max_retries is None
+    @pytest.mark.parametrize("key", ["max_reselections", "fallback_max_reselections"])
+    @pytest.mark.parametrize("bad", [-1, 101, 2.5, "three"])
+    def test_reselection_bounds(self, key, bad):
+        with pytest.raises(ValidationError):
+            LBPolicyConfig.model_validate({key: bad})
+
+    @pytest.mark.parametrize("key", ["max_reselections", "fallback_max_reselections"])
+    def test_reselection_zero_is_a_configured_value(self, key):
+        # 0 is legal and means "do not re-select this tier"; the plugin
+        # reads it from the matchRule, so it must be rendered, not dropped.
+        config = LBPolicyConfig.model_validate({key: 0})
+        assert getattr(config, key) == 0
+        assert config.to_gateway_rule()[self.KEYS[key]] == 0
+
+    def test_reselection_defaults_to_off_and_is_always_rendered(self):
+        # Both tiers default to no re-selection, and the default is written
+        # out explicitly: a route that never set the knobs must not depend
+        # on the plugin's compiled-in value.
+        rule = LBPolicyConfig.model_validate({}).to_gateway_rule()
+        assert rule["maxReselections"] == 0
+        assert rule["fallbackMaxReselections"] == 0
+
+    def test_reselection_reaches_the_wasm_rule(self):
+        config = LBPolicyConfig.model_validate(
+            {"max_reselections": 3, "fallback_max_reselections": 1}
+        )
+        rule = config.to_gateway_rule()
+        assert rule["maxReselections"] == 3
+        assert rule["fallbackMaxReselections"] == 1
+        assert "max_retries" not in rule
+
+    def test_safety_valve_covers_the_plugin_budgets(self):
+        # The valve is 1 + both budgets: one hop per re-selection plus the
+        # pass on which the plugin answers an exhausted request itself.
+        # A default route gets the deployment default, not 1.
+        from gpustack.routes.plugins.lb.reconciler import _ensure_envoy_filter
+
+        written = {}
+
+        class _Api:
+            async def create_envoyfilter(self, namespace, body):
+                written["body"] = body
+
+        import asyncio
+
+        asyncio.run(
+            _ensure_envoy_filter(
+                namespace="ns",
+                ingress_name="ai-route-route-2.internal",
+                istio_networking_api=_Api(),
+                present=True,
+                max_internal_redirects=1 + 3 + 1,
+            )
+        )
+        action = (
+            written["body"]
+            .spec.configPatches[1]
+            .patch.value["typed_per_filter_config"][
+                "envoy.filters.http.custom_response"
+            ]["value"]["custom_response_matcher"]["matcher_list"]["matchers"][0][
+                "on_match"
+            ][
+                "action"
+            ][
+                "typed_config"
+            ][
+                "value"
+            ]
+        )
+        assert action["max_internal_redirects"] == 5
 
     def test_keep_groups_narrows_definitions(self):
         # A definition no candidate lists is left out so the plugin config
@@ -528,6 +595,20 @@ class TestSyncModelRouteLb:
         assert updates[0].rules[0].config["candidates"] == [{"cluster": "c"}]
         assert updates[0].create_base is None  # missing CR is not recreated
         assert filters == [(True, None)]
+
+    def test_safety_valve_is_sized_from_the_budgets(self, monkeypatch):
+        # With a policy on the route the valve is 1 + both budgets, and the
+        # budgets themselves ride the rendered rule for the wasm plugin.
+        collector, filters = self._run(
+            monkeypatch,
+            rendered=True,
+            meta={"lb": {"max_reselections": 2, "fallback_max_reselections": 4}},
+        )
+        updates = self._updates(collector)
+        config = updates[0].rules[0].config
+        assert config["maxReselections"] == 2
+        assert config["fallbackMaxReselections"] == 4
+        assert filters == [(True, 7)]
 
     def test_policy_knobs_ride_the_rendered_rule(self, monkeypatch):
         # health/reject/maxBodyBytes reach the gateway through the same

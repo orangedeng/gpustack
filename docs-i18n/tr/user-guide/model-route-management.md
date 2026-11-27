@@ -89,10 +89,14 @@ Adlar rota işlenirken çözülür: rotanın tanımlamadığı bir adı listeley
 
 ### Yeniden Seçim Bütçesi { #re-selection-budget }
 
-Bir hedef yönlendirilebilir bir durum koduyla başarısız olduğunda, yedekleme eklentisi isteği rotaya yeniden sokar ve LB eklentisi başka bir aday seçer. `plugins.lb.max_retries`, bir isteğin bu geçişlerden kaç kez yapabileceğini sınırlar: varsayılan 10, en az 1'dir (ağ geçidi 0'ı 1 olarak ele alır). Gruplar, ağırlıklar ve sağlık durumundan sonra istek için izin verilen her aday bütçe içinde denenebilir; bütçe tükendiğinde istemci son yanıtı alır.
+Bir hedef yönlendirilebilir bir durum koduyla başarısız olduğunda istek rotaya yeniden girer ve LB eklentisi onu **farklı bir** hedefe yönlendirir. Bunu iki bütçe sınırlar, katman başına bir tane, ve ikisi de varsayılan olarak 0'dır (yeniden seçim yok):
 
-Yedek hedefler (`fallback_status_codes`) ayrı bir yedekleme eklentisi tarafından işlenir ve LB adayı seçimine katılmaz. Bir rota, LB adayları arasındaki trafik dağıtımını olağanüstü durum kurtarma için yedek hedeflerle birleştirebilir.
+- `plugins.lb.max_reselections`: isteğin başka bir **ana katman** hedefine kaç kez yönlendirilebileceği.
+- `plugins.lb.fallback_max_reselections`: ilk hedeften sonra başka bir **yedekleme katmanı** hedefine kaç kez yönlendirilebileceği.
 
+Bunlar yeniden seçim sayar, yeniden deneme saymaz: aynı hedefe istek hiçbir zaman iki kez gönderilmez, dolayısıyla üç hedefli bir rota bütçeden bağımsız olarak üç denemede durur. `max_reselections: 0` ile ilk hata doğrudan yedekleme katmanına gider (rotada yoksa LB eklentisi 503 döner); `fallback_max_reselections: 0` ile yedekleme katmanının ilk hedefi tüm denemedir. İki bütçe bağımsız sayılır: ana bütçenin tükenmesi bir yedek hedefe ulaşılıp ulaşılmayacağını belirlemez. İkisi de tükendiğinde LB eklentisi ek yönlendirme yapmadan `no_candidate` 503 yanıtını anında verir.
+
+Yedek hedefler (`fallback_status_codes`), rotanın LB aday havuzunun yedekleme katmanını oluşturur: normal trafiğe katılmazlar ve yalnızca ana katman tükendiğinde veya bütçesi harcandığında kullanılırlar.
 ## Rota Erişimini Yetkilendir { #authorize-route-access }
 
 1. `Routes` sayfasına gidin.

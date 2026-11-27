@@ -511,4 +511,14 @@ async def sync_model_route_lb(
         ingress_name=ingress_name,
         istio_networking_api=istio_networking_api,
         present=rule_config is not None,
+        # The safety valve: one hop per re-selection the plugin may make
+        # in either tier, plus the pass on which it answers an exhausted
+        # request itself. At least 1 -- the gateway treats 0 as 1 anyway.
+        max_internal_redirects=(
+            None
+            if policy_config is None
+            else 1
+            + policy_config.max_reselections
+            + policy_config.fallback_max_reselections
+        ),
     )
