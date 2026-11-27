@@ -1120,6 +1120,27 @@ class TestEnrichFromMeta:
         sections = asyncio.run(LBPlugin().enrich_routes([route], session=None))
         assert sections == {1: {"mode": "invalid", "config": {"enabled": False}}}
 
+    def test_groups_are_reported_without_a_mode(self):
+        # All targets at weight 0 and no capability plugin derive no mode,
+        # yet the reconciler routes such a route by its target groups: the
+        # stored policy must still be reported, or a client sees nothing
+        # to edit.
+        import asyncio
+
+        from gpustack.routes.plugins.lb.plugin import LBPlugin
+        from gpustack.schemas.model_routes import ModelRoute
+
+        config = {"groups": [{"name": "vip", "match": {}}]}
+        route = ModelRoute(
+            id=1,
+            name="r",
+            targets=0,
+            ready_targets=0,
+            meta={"lb": config},
+        )
+        sections = asyncio.run(LBPlugin().enrich_routes([route], session=None))
+        assert sections == {1: {"mode": None, "config": config}}
+
     def test_no_section_without_stored_mode(self):
         import asyncio
 
