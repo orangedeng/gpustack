@@ -81,6 +81,8 @@ Hedef grupları, ağırlıklar veya ilke eklentileri uygulanmadan önce her iste
     - `headers[]` — `exact` veya `prefix` seçeneklerinden tam olarak biriyle istek başlığı `name`.
     - `model` — istenen model adı: tam bir ad, `prefix*` deseni veya `*`.
     - `context_length` — istek gövdesinin bayt cinsinden uzunluğu `min` / `max` aralığında. Ölçülemeyen bir sınır hiçbir zaman eşleşmez; bu durumda istek tam havuzda kalır.
+    - `context_tokens` — isteğin **tahmini** prompt token sayısı `min` / `max` aralığında: baytlardan türetilmiş bir oran değil, ağ geçidinin proxy yönlendiricisinin istek metni üzerinde yaptığı gerçek belirteç sayımı. Yönlendiricinin ölçmediği istekler hiçbir sınırla eşleşmez. `context_length` ile karşılıklı dışlar (eklenti yalnızca baytları değerlendirir, token sınırlarını yok sayar); bu koşulu içeren bir LB eklentisi sürümü ve `gpustack-generic-proxy-router` 1.3.0 veya üzeri gerekir. Yönlendirici varsayılan olarak ölçüm yapar; etkinleştirmek için ayrı bir ağ geçidi ayarı gerekmez.
+    - `has_image` — `true` / `false`: istek görüntü içerik parçaları taşıyor mu. `false` gerçek bir koşuldur ("bu havuz görme desteklemez"), "ayarlanmadı" değil. `context_tokens` ile aynı eklenti sürümünü gerektirir.
     - Boş bir `match` her şeyle eşleşir: her istek grubun üyelerine daraltılır.
 
 Hiçbir grupla eşleşmeyen istek, gruplu olsun veya olmasın tam aday havuzu tarafından karşılanır. Bir hedef birden fazla gruba ait olabilir. Yedek hedefler hiçbir zaman gruplara katılmaz — hangi grup eşleşmiş olursa olsun yalnızca kendi `fallback_status_codes` değerlerine göre yanıt verirler.
