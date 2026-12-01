@@ -77,6 +77,8 @@ Target groups narrow a route's candidate pool per request before weights or poli
     - `headers[]` — request header `name` with exactly one of `exact` or `prefix`.
     - `model` — the requested model name: an exact name, a `prefix*` pattern, or `*`.
     - `context_length` — request body length in bytes within `min` / `max`. A bound that cannot be measured never matches, so the request stays on the full pool.
+    - `context_tokens` — the request's **estimated** prompt token count within `min` / `max`: a real tokenizer count of the request text, measured by the gateway's proxy router rather than derived from bytes. Requests the router did not measure match neither bound. Mutually exclusive with `context_length` (the plugin evaluates bytes only and drops the token bounds); needs an LB plugin release that ships the condition and `gpustack-generic-proxy-router` 1.3.0 or later. The router measures by default; there is no gateway setting to turn on.
+    - `has_image` — `true` / `false`: whether the request carries image content parts. `false` is a real condition ("this pool has no vision"), not "unset". Needs the same plugin release as `context_tokens`.
     - An empty `match` is a catch-all: every request narrows to the group's members.
 
 A request that matches no group is served by the full candidate pool, grouped or not. A target can belong to several groups. Fallback targets never take part in groups — they answer only on their `fallback_status_codes`, whatever group matched.
