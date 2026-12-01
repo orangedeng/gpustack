@@ -41,6 +41,7 @@ from gpustack.routes import (
     openai,
     workers,
     usage,
+    usage_details,
     resource_usage,
     resource_monitoring,
     cloud_credentials,
@@ -182,6 +183,11 @@ v1_base_router.include_router(users.me_router, prefix="/users", tags=["Users"])
 v1_base_router.include_router(users.directory_router, tags=["Users"])
 v1_base_router.include_router(api_keys.router, prefix="/api-keys", tags=["API Keys"])
 v1_base_router.include_router(usage.router, prefix="/usage", tags=["Usage"])
+# Per-request audit list over model_usage_details (+ archive). Mounted for
+# every authenticated user like the breakdown; the handler downgrades a
+# non-manager's ``all`` scope to ``self`` and refuses worker / cluster
+# service accounts, since a detail row names the API key behind each call.
+v1_base_router.include_router(usage_details.router, prefix="/usage", tags=["Usage"])
 v1_base_router.include_router(resource_usage.router, prefix="/usage", tags=["Usage"])
 v1_base_router.include_router(
     me_orgs.router,
