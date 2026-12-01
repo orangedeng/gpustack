@@ -9,7 +9,7 @@ as-is, so a name drift between the two sides is a silent behavior gap —
 keep them in step.
 """
 
-from typing import Any, Dict, List, Optional, Set
+from typing import Any, ClassVar, Dict, List, Optional, Set
 
 from pydantic import BaseModel, Field, field_validator, model_validator
 
@@ -82,9 +82,12 @@ class LBGroupHeaderMatch(BaseModel):
         return out
 
 
-class LBGroupContextLength(BaseModel):
-    """Request body length bounds in bytes. A bound with no measurement
-    available never matches, so the request stays on the full pool."""
+class LBGroupBounds(BaseModel):
+    """A ``{min, max}`` pair with either side allowed to stay open: the
+    shape the plugin reads for every condition it bounds (bytes, estimated
+    tokens). ``_label`` names the stored key in error messages."""
+
+    _label: ClassVar[str] = "bounds"
 
     min: Optional[int] = Field(default=None, ge=0)
     max: Optional[int] = Field(default=None, ge=0)
@@ -92,11 +95,27 @@ class LBGroupContextLength(BaseModel):
     @model_validator(mode="after")
     def min_not_above_max(self):
         if self.min is not None and self.max is not None and self.min > self.max:
-            raise ValueError("context_length.min must not be greater than max")
+            raise ValueError(f"{self._label}.min must not be greater than max")
         return self
 
     def to_gateway(self) -> Dict[str, Any]:
         return self.model_dump(exclude_none=True)
+
+
+class LBGroupContextLength(LBGroupBounds):
+    """Request body length bounds in bytes. A bound with no measurement
+    available never matches, so the request stays on the full pool."""
+
+    _label = "context_length"
+
+
+class LBGroupContextTokens(LBGroupBounds):
+    """Bounds on the request's ESTIMATED prompt token count (a real BPE
+    over the request text, measured by the gateway's proxy router and
+    published in the request context). A request the router did not
+    measure matches neither bound."""
+
+    _label = "context_tokens"
 
 
 class LBGroupMatch(BaseModel):
@@ -107,6 +126,21 @@ class LBGroupMatch(BaseModel):
     model: Optional[str] = Field(default=None, max_length=256)
     """model-mapper pattern syntax: exact, ``prefix*`` or ``*``."""
     context_length: Optional[LBGroupContextLength] = None
+    context_tokens: Optional[LBGroupContextTokens] = None
+    # Strict: pydantic's lax mode reads "yes" / "on" as True, and False is a
+    # real condition -- a coerced value would silently move traffic.
+    has_image: Optional[bool] = Field(default=None, strict=True)
+    """Whether the request carries image content parts. ``False`` is a real
+    condition (\"this pool has no vision\"), not \"unset\"."""
+
+    @model_validator(mode="after")
+    def one_size_condition(self):
+        # The plugin evaluates a group that sets both on bytes only and
+        # drops the token bounds with a warning; refuse it here so a saved
+        # condition is never one the gateway silently ignores.
+        if self.context_length is not None and self.context_tokens is not None:
+            raise ValueError("set at most one of context_length / context_tokens")
+        return self
 
     def to_gateway(self) -> Dict[str, Any]:
         out: Dict[str, Any] = {}
@@ -118,6 +152,12 @@ class LBGroupMatch(BaseModel):
             bounds = self.context_length.to_gateway()
             if bounds:
                 out["contextLength"] = bounds
+        if self.context_tokens is not None:
+            bounds = self.context_tokens.to_gateway()
+            if bounds:
+                out["contextTokens"] = bounds
+        if self.has_image is not None:
+            out["hasImage"] = self.has_image
         return out
 
 

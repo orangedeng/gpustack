@@ -82,6 +82,17 @@ class TestBuildCandidate:
             {"headers": [{"name": "x", "exact": "a", "prefix": "b"}]},
             {"context_length": {"min": 10, "max": 5}},
             {"context_length": {"min": -1}},
+            {"context_tokens": {"min": 10, "max": 5}},
+            {"context_tokens": {"max": -1}},
+            # A non-bool is refused rather than coerced: False is a real
+            # condition ("no vision"), so "yes" -> False would silently
+            # move every image request off the group.
+            {"has_image": "yes"},
+            # Bytes and tokens in one group: the plugin keeps bytes only.
+            {
+                "context_length": {"min": 65536},
+                "context_tokens": {"min": 32000},
+            },
         ],
     )
     def test_group_match_rejects_malformed_conditions(self, match):
@@ -100,13 +111,20 @@ class TestBuildCandidate:
                             "context_length": {"min": 65536},
                         },
                     },
+                    {
+                        "name": "long-prompt",
+                        "match": {"context_tokens": {"min": 32000}},
+                    },
+                    {"name": "vision", "match": {"has_image": True}},
+                    {"name": "text-only", "match": {"has_image": False}},
                     {"name": "catch-all"},
                 ]
             }
         )
-        # contextLength is lowerCamel on the wire; an empty match renders
-        # as {} (the plugin's catch-all); order is preserved (first match
-        # wins).
+        # contextLength / contextTokens are lowerCamel on the wire; hasImage
+        # is a bool whose False is rendered, not dropped; an empty match
+        # renders as {} (the plugin's catch-all); order is preserved (first
+        # match wins).
         assert config.to_gateway_rule()["groups"] == [
             {
                 "name": "vip",
@@ -116,6 +134,9 @@ class TestBuildCandidate:
                     "contextLength": {"min": 65536},
                 },
             },
+            {"name": "long-prompt", "match": {"contextTokens": {"min": 32000}}},
+            {"name": "vision", "match": {"hasImage": True}},
+            {"name": "text-only", "match": {"hasImage": False}},
             {"name": "catch-all", "match": {}},
         ]
 
