@@ -62,6 +62,7 @@ from gpustack.schemas.workers import (
     WorkersPublic,
     Worker,
     WorkerRegistrationPublic,
+    WorkerStatusPublic,
     WorkerStatusStored,
     WorkerStateEnum,
 )
@@ -1324,18 +1325,18 @@ async def delete_worker(
                 )
 
 
-async def _parse_worker_status(request: Request) -> WorkerStatusStored:
+async def _parse_worker_status(request: Request) -> WorkerStatusPublic:
     """Validate worker status directly from JSON bytes via pydantic-core."""
     body = await request.body()
     try:
-        return WorkerStatusStored.model_validate_json(body)
+        return WorkerStatusPublic.model_validate_json(body)
     except ValidationError as exc:
         raise RequestValidationError(exc.errors()) from None
 
 
 async def create_worker_status(
     user: CurrentUserDep,
-    input: WorkerStatusStored = Depends(_parse_worker_status),
+    input: WorkerStatusPublic = Depends(_parse_worker_status),
     include_identity: bool = False,
 ):
     if user.worker is None:
@@ -1354,10 +1355,11 @@ async def create_worker_status(
     # worker_uuid is identity assigned by the server at registration; the
     # worker client echoes it back on every status sync. Accept the field
     # for compatibility but never let a status report rewrite it.
+    stored_fields = WorkerStatusStored.model_fields
     input_dict = {
         key: getattr(input, key)
         for key in input.model_fields_set
-        if key != "worker_uuid"
+        if key in stored_fields and key != "worker_uuid"
     }
     input_dict["heartbeat_time"] = heartbeat_time
 
@@ -1365,20 +1367,48 @@ async def create_worker_status(
     async with worker_status_flush_buffer_lock:
         worker_status_flush_buffer[user.worker.id] = input_dict
 
+    if input.upgrade_report is not None:
+        from gpustack.server.worker_upgrade_sync import apply_worker_upgrade_report
+
+        try:
+            await apply_worker_upgrade_report(user.worker.id, input.upgrade_report)
+        except Exception as exc:
+            logger.warning(
+                "Failed to process upgrade report for worker %s: %s",
+                user.worker.id,
+                exc,
+            )
+
     if include_identity:
         worker = await WorkerService().get_by_id(user.worker.id)
         if worker is not None and worker.deleted_at is None:
+            payload = {
+                "id": worker.id,
+                "name": worker.name,
+                "ip": worker.ip,
+                "cluster_id": worker.cluster_id,
+                "owner_principal_id": worker.owner_principal_id,
+                "system_principal_id": worker.system_principal_id,
+                "me": True,
+            }
+            from gpustack.server.worker_upgrade_sync import (
+                get_pending_worker_upgrade_request,
+            )
+
+            try:
+                upgrade_request = await get_pending_worker_upgrade_request(worker)
+            except Exception as exc:
+                logger.warning(
+                    "Failed to look up pending upgrade request for worker %s: %s",
+                    worker.id,
+                    exc,
+                )
+                upgrade_request = None
+            if upgrade_request is not None:
+                payload["upgrade_request"] = upgrade_request
             return JSONResponse(
                 status_code=200,
-                content={
-                    "id": worker.id,
-                    "name": worker.name,
-                    "ip": worker.ip,
-                    "cluster_id": worker.cluster_id,
-                    "owner_principal_id": worker.owner_principal_id,
-                    "system_principal_id": worker.system_principal_id,
-                    "me": True,
-                },
+                content=payload,
             )
 
     return Response(status_code=204)

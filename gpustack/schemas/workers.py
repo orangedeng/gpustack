@@ -30,6 +30,7 @@ from gpustack.schemas.common import (
     UTCDateTime,
     pydantic_column_type,
 )
+from gpustack.schemas.cluster_upgrades import WorkerUpgradeReport
 from typing import List
 from sqlalchemy.orm import declarative_base
 
@@ -490,6 +491,7 @@ class WorkerStatusStored(BaseModel):
 
 class WorkerStatusPublic(WorkerStatusStored):
     gateway_endpoint: Optional[str] = None
+    upgrade_report: Optional[WorkerUpgradeReport] = None
 
 
 class WorkerLabelOption(BaseModel):

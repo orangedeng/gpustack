@@ -63,6 +63,7 @@ logger = logging.getLogger(__name__)
 PENDING_TIMEOUT_SECONDS = 600
 HELPER_STALE_SECONDS = 120
 HELPER_SILENT_TIMEOUT_SECONDS = 1800
+PREPULL_TIMEOUT_SECONDS = 1800
 ATTEMPT_TIMEOUT_SECONDS = 1200
 READY_HOLD_SECONDS = 60
 DOCKER_PREPULL_CONCURRENCY = 3
@@ -731,11 +732,23 @@ class ClusterUpgradeController:
         workers_by_id: Dict[int, Worker],
         now: datetime,
     ) -> None:
-        in_prepull = [
-            a
-            for a in latest_attempts
-            if a.phase == ClusterUpgradeAttemptPhase.PREPULLING.value
-        ]
+        in_prepull = []
+        for a in latest_attempts:
+            if a.phase != ClusterUpgradeAttemptPhase.PREPULLING.value:
+                continue
+            started_at = _as_utc(a.started_at) or now
+            if (now - started_at).total_seconds() >= PREPULL_TIMEOUT_SECONDS:
+                a.phase = ClusterUpgradeAttemptPhase.SKIPPED.value
+                a.reason = "pull_failed"
+                a.message = a.message or "prepull timed out after 30 minutes"
+                a.finished_at = now
+                worker = (
+                    workers_by_id.get(a.worker_id) if a.worker_id is not None else None
+                )
+                if worker is not None:
+                    worker.upgrade_phase = ClusterUpgradeAttemptPhase.SKIPPED.value
+                continue
+            in_prepull.append(a)
         pending = sorted(
             [
                 a
@@ -932,8 +945,11 @@ class ClusterUpgradeController:
                 )
                 restarted = count_restarted_instances(before_restarts, after_restarts)
                 if restarted > 0:
+                    restart_note = f"{restarted} instance(s) restarted during upgrade"
                     attempt.message = (
-                        f"{restarted} instance(s) restarted during upgrade"
+                        f"{attempt.message}; {restart_note}"
+                        if attempt.message
+                        else restart_note
                     )
                 attempt.phase = ClusterUpgradeAttemptPhase.COMPLETED.value
                 attempt.reason = None
@@ -1119,6 +1135,22 @@ class ClusterUpgradeController:
                 await self._dispatch_attempt_for_switch(
                     session, run, attempt, worker, now
                 )
+                continue
+
+            if (
+                cluster.provider != ClusterProvider.Kubernetes
+                and attempt.phase == ClusterUpgradeAttemptPhase.PREPULLING.value
+            ):
+                started_at = _as_utc(attempt.started_at) or now
+                if (now - started_at).total_seconds() >= PREPULL_TIMEOUT_SECONDS:
+                    attempt.phase = ClusterUpgradeAttemptPhase.SKIPPED.value
+                    attempt.reason = "pull_failed"
+                    attempt.message = (
+                        attempt.message or "prepull timed out after 30 minutes"
+                    )
+                    attempt.finished_at = now
+                    if worker is not None:
+                        worker.upgrade_phase = ClusterUpgradeAttemptPhase.SKIPPED.value
                 continue
 
             if attempt.phase in (

@@ -297,6 +297,29 @@ class ClusterUpgradeAttemptPublic(PublicFields, BaseModel):
     maintenance_before: Optional[Dict[str, Any]] = None
 
 
+class WorkerUpgradeRequest(BaseModel):
+    """Upgrade command piggybacked on ``POST /v2/worker-status?include_identity=true``."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    request_id: str
+    action: str  # "prepull" | "switch"
+    image: str
+
+
+class WorkerUpgradeReport(BaseModel):
+    """Worker upgrade progress report piggybacked on ``POST /v2/worker-status``."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    request_id: str
+    phase: str  # "prepulled" | "switching" | "completed" | "failed" | "skipped"
+    reason: Optional[str] = None
+    message: Optional[str] = None
+    source: Optional[str] = None
+    prev_container_name: Optional[str] = None
+
+
 class ClusterUpgradeStatePublic(BaseModel):
     """Combined run and attempts response for upgrade endpoints."""
 
