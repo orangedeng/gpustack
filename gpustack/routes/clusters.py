@@ -1284,6 +1284,12 @@ async def delete_cluster(session: SessionDep, ctx: TenantContextDep, id: int):
             message=f"cluster {existing.name}(id: {id}) has model instances, cannot be deleted"
         )
     try:
+        # Break the clusters <-> cluster_upgrade_runs circular FK before
+        # cascading delete so MySQL and OceanBase do not reject the delete.
+        if existing.active_upgrade_id is not None:
+            existing.active_upgrade_id = None
+            session.add(existing)
+            await session.flush()
         await existing.delete(session=session)
     except Exception as e:
         raise InternalServerErrorException(message=f"Failed to delete cluster: {e}")
