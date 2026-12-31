@@ -435,6 +435,7 @@ SERVER_OWNED_VALUE_PATHS = frozenset(
         "server.enabled",
         "worker.enabled",
         "worker.serverURL",
+        "worker.upgrade.enabled",
     }
 )
 
@@ -534,6 +535,24 @@ class K8sOptions(BaseModel):
         default=None,
         alias="operator",
         description="Operator-specific deployment options for the cluster.",
+    )
+    gpu_vendors: Optional[List[str]] = PydanticField(
+        default=None,
+        alias="gpuVendors",
+        description=(
+            "Persisted GPU vendor runtimes rendered for this cluster's worker "
+            "DaemonSets (e.g. ['nvidia']). Populated from explicit manifest "
+            "downloads, in-cluster ConfigMap readback, or upgrade confirmation."
+        ),
+    )
+    cpu_worker_enabled: Optional[bool] = PydanticField(
+        default=None,
+        alias="cpuWorkerEnabled",
+        description=(
+            "Whether the CPU worker DaemonSet is enabled for this cluster. "
+            "Populated from explicit manifest downloads, in-cluster ConfigMap "
+            "readback, or upgrade confirmation."
+        ),
     )
     helm_values: Optional[Dict[str, Any]] = PydanticField(
         default=None,
@@ -1030,6 +1049,23 @@ class ClusterBase(ClusterCreateBase):
             unique=True,
         ),
     )
+    upgrade_phase: Optional[str] = Field(
+        default=None,
+        sa_column=Column(String(32), nullable=True),
+    )
+    active_upgrade_id: Optional[int] = Field(
+        default=None,
+        sa_column=Column(
+            sa.Integer,
+            sa.ForeignKey(
+                "cluster_upgrade_runs.id",
+                ondelete="SET NULL",
+                use_alter=True,
+                name="fk_clusters_active_upgrade_id",
+            ),
+            nullable=True,
+        ),
+    )
 
 
 class ClusterLoadSummary(BaseModel):
@@ -1108,6 +1144,7 @@ class Cluster(ClusterBase, BaseModelMixin, table=True):
     _workers: int = PrivateAttr(default=-1)
     _ready_workers: int = PrivateAttr(default=-1)
     _gpus: int = PrivateAttr(default=-1)
+    _outdated_workers: int = PrivateAttr(default=-1)
     _load: Optional[ClusterLoadSummary] = PrivateAttr(default=None)
 
     @computed_field()
@@ -1164,6 +1201,27 @@ class Cluster(ClusterBase, BaseModelMixin, table=True):
             pass
         return len(self.cluster_models or [])
 
+    @computed_field()
+    @property
+    def outdated_workers(self) -> int:
+        try:
+            if self._outdated_workers >= 0:
+                return self._outdated_workers
+        except (TypeError, AttributeError):
+            pass
+        from gpustack.extension import resolve_version_info
+
+        server_version = resolve_version_info()[0]
+        if not server_version or server_version == "0.0.0":
+            return 0
+        return sum(
+            1
+            for w in self.cluster_workers or []
+            if getattr(w, "deleted_at", None) is None
+            and getattr(w, "worker_version", None)
+            and w.worker_version != server_version
+        )
+
     def __hash__(self):
         return hash(self.id)
 
@@ -1178,6 +1236,7 @@ class Cluster(ClusterBase, BaseModelMixin, table=True):
         ready_workers: int = -1,
         gpus: int = -1,
         models: int = -1,
+        outdated_workers: int = -1,
         **kwargs,
     ):
         super().__init__(**kwargs)
@@ -1185,6 +1244,7 @@ class Cluster(ClusterBase, BaseModelMixin, table=True):
         self._ready_workers = ready_workers
         self._gpus = gpus
         self._models = models
+        self._outdated_workers = outdated_workers
 
 
 class ClusterListParams(ListParams):
@@ -1211,6 +1271,7 @@ class ClusterPublic(ClusterBase, PublicFields):
     ready_workers: int = Field(default=0)
     gpus: int = Field(default=0)
     models: int = Field(default=0)
+    outdated_workers: int = Field(default=0)
     load: Optional[ClusterLoadSummary] = Field(default=None)
     worker_config: Optional[PredefinedConfigPublic] = Field(default=None)
     k8s_options: Optional[K8sOptionsPublic] = Field(default=None)

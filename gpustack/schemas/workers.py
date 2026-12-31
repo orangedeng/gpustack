@@ -321,6 +321,14 @@ class Maintenance(BaseModel):
             "active reachability checks are disabled."
         ),
     )
+    upgrade_task_id: Optional[int] = PydanticField(
+        default=None,
+        json_schema_extra={"readOnly": True},
+        description=(
+            "Attempt ID owning this maintenance window during a cluster "
+            "upgrade; cleared when an administrator modifies maintenance."
+        ),
+    )
 
 
 PD_CONFIGURED_KV_CONDUCTOR = "configured_kv_conductor"
@@ -475,6 +483,9 @@ class WorkerStatusStored(BaseModel):
     proxy_mode: Optional[ModelInstanceProxyModeEnum] = Field(
         default=ModelInstanceProxyModeEnum.WORKER,
     )
+    upgrade_capability: Optional[str] = Field(
+        default=None, sa_column=Column(String(64), nullable=True)
+    )
 
 
 class WorkerStatusPublic(WorkerStatusStored):
@@ -574,6 +585,10 @@ class WorkerBase(WorkerCreate):
             nullable=True,
             unique=True,
         ),
+    )
+    upgrade_phase: Optional[str] = Field(
+        default=None,
+        sa_column=Column(String(32), nullable=True),
     )
 
     def compute_state(self):

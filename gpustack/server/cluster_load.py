@@ -133,9 +133,13 @@ def parse_raw_maintenance(raw: Any) -> Optional[Maintenance]:
             not raw.get("enabled")
             and raw.get("message") is None
             and raw.get("worker_proxy_heartbeat_lost") is None
+            and raw.get("upgrade_task_id") is None
         ):
             return Maintenance.model_construct(
-                enabled=False, message=None, worker_proxy_heartbeat_lost=None
+                enabled=False,
+                message=None,
+                worker_proxy_heartbeat_lost=None,
+                upgrade_task_id=None,
             )
         return Maintenance.model_validate(raw)
     return None
@@ -823,12 +827,43 @@ def _parse_raw_worker_status(raw_status: Any) -> Any:
     return raw_status
 
 
+def _is_worker_version_outdated(
+    worker_version: Optional[str], server_version: Optional[str]
+) -> bool:
+    if not server_version or server_version == "0.0.0":
+        return False
+    return bool(worker_version) and worker_version != server_version
+
+
 def _aggregate_raw_cluster_workers(
-    rows: Sequence[Tuple[Optional[int], Optional[int], Any, Any, Any]],
+    rows: Sequence[Tuple[Any, ...]],
+    server_version: Optional[str] = None,
 ) -> Dict[int, Dict[str, Any]]:
     """Aggregate summary counts and live load metrics per cluster from raw rows."""
+    if server_version is None:
+        from gpustack.extension import resolve_version_info
+
+        server_version = resolve_version_info()[0]
     by_cluster: Dict[int, Dict[str, Any]] = {}
-    for worker_id, cluster_id, state, deleted_at, raw_status in rows:
+    for row in rows:
+        if len(row) >= 6:
+            worker_id, cluster_id, state, deleted_at, raw_status, worker_version = (
+                row[0],
+                row[1],
+                row[2],
+                row[3],
+                row[4],
+                row[5],
+            )
+        else:
+            worker_id, cluster_id, state, deleted_at, raw_status = (
+                row[0],
+                row[1],
+                row[2],
+                row[3],
+                row[4],
+            )
+            worker_version = None
         if cluster_id is None:
             continue
         bucket = by_cluster.get(cluster_id)
@@ -836,6 +871,7 @@ def _aggregate_raw_cluster_workers(
             bucket = {
                 "workers": 0,
                 "ready_workers": 0,
+                "outdated_workers": 0,
                 "gpus": 0,
                 "live_ready_workers": 0,
                 "ready_worker_ids": set(),
@@ -863,6 +899,10 @@ def _aggregate_raw_cluster_workers(
             by_cluster[cluster_id] = bucket
 
         bucket["workers"] += 1
+        if deleted_at is None and _is_worker_version_outdated(
+            worker_version, server_version
+        ):
+            bucket["outdated_workers"] += 1
         is_ready = getattr(state, "value", state) == WorkerStateEnum.READY.value
         if is_ready:
             bucket["ready_workers"] += 1
@@ -1022,6 +1062,7 @@ async def _fetch_uncached_cluster_buckets(
             Worker.cluster_id,
             Worker.state,
             Worker.deleted_at,
+            Worker.worker_version,
         ).where(col(Worker.cluster_id).in_(uncached_ids))
         worker_res = await session.exec(stmt.execution_options(autoflush=False))
         light_rows = worker_res.all() if worker_res is not None else []
@@ -1031,7 +1072,14 @@ async def _fetch_uncached_cluster_buckets(
             session, [(row[0], row[1]) for row in light_rows]
         )
         worker_rows = [
-            (row[0], row[2], row[3], row[4], statuses_by_id.get(row[0]))
+            (
+                row[0],
+                row[2],
+                row[3],
+                row[4],
+                statuses_by_id.get(row[0]),
+                row[5] if len(row) > 5 else None,
+            )
             for row in light_rows
         ]
     else:
@@ -1041,6 +1089,7 @@ async def _fetch_uncached_cluster_buckets(
             Worker.state,
             Worker.deleted_at,
             raw_worker_status_text_column(),
+            Worker.worker_version,
         ).where(col(Worker.cluster_id).in_(uncached_ids))
         worker_res = await session.exec(stmt.execution_options(autoflush=False))
         worker_rows = worker_res.all() if worker_res is not None else []
@@ -1171,6 +1220,7 @@ async def populate_clusters_summary_and_load(
         bucket = buckets.get(cid) if cid is not None else None
         cluster._workers = bucket["workers"] if bucket else 0
         cluster._ready_workers = bucket["ready_workers"] if bucket else 0
+        cluster._outdated_workers = bucket.get("outdated_workers", 0) if bucket else 0
         cluster._gpus = bucket["gpus"] if bucket else 0
         cluster._models = model_counts.get(cid, 0) if cid is not None else 0
         cluster._load = _build_cluster_load_from_bucket(

@@ -217,6 +217,18 @@ from gpustack.schemas.cluster_access import (
     ClusterAccess,
     ClusterAccessPublic,
 )
+from gpustack.schemas.cluster_upgrades import (
+    ClusterUpgradeAttempt,
+    ClusterUpgradeAttemptPhase,
+    ClusterUpgradeAttemptPublic,
+    ClusterUpgradeCreate,
+    ClusterUpgradePreviewPublic,
+    ClusterUpgradeRun,
+    ClusterUpgradeRunPhase,
+    ClusterUpgradeRunPublic,
+    ClusterUpgradeStatePublic,
+    WorkerUpgradeCapability,
+)
 from gpustack.schemas.links import ModelRoutePrincipalLink  # noqa: F401
 from gpustack.schemas.gpu_instance_persistent_volume_types import (
     GPUInstancePersistentVolumeType,
@@ -434,6 +446,16 @@ __all__ = [
     "RequestPriorityClassesPublic",
     "ClusterAccess",
     "ClusterAccessPublic",
+    "ClusterUpgradeAttempt",
+    "ClusterUpgradeAttemptPhase",
+    "ClusterUpgradeAttemptPublic",
+    "ClusterUpgradeCreate",
+    "ClusterUpgradePreviewPublic",
+    "ClusterUpgradeRun",
+    "ClusterUpgradeRunPhase",
+    "ClusterUpgradeRunPublic",
+    "ClusterUpgradeStatePublic",
+    "WorkerUpgradeCapability",
     "GPUInstancePersistentVolumeType",
     "GPUInstancePersistentVolumeTypeListParams",
     "GPUInstancePersistentVolumeTypeCreate",

@@ -1247,8 +1247,11 @@ async def update_worker(
 
     patch = worker_in.model_dump(exclude_unset=True)
     if worker_in.maintenance is not None:
+        # An administrator editing maintenance takes ownership from any active
+        # upgrade attempt so the controller will not overwrite the operator's setting.
+        maint_in = worker_in.maintenance.model_copy(update={"upgrade_task_id": None})
         worker.maintenance = _maintenance_with_server_liveness(
-            worker_in.maintenance, worker, worker.proxy_mode
+            maint_in, worker, worker.proxy_mode
         )
         worker.compute_state()
         patch["maintenance"] = worker.maintenance

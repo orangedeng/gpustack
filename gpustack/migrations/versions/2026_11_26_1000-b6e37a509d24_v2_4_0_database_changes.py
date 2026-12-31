@@ -152,6 +152,7 @@ import sqlmodel
 import gpustack
 from gpustack.migrations.utils import (
     column_exists,
+    foreign_key_names,
     index_exists,
     is_opengauss,
     table_exists,
@@ -502,6 +503,7 @@ def upgrade() -> None:
     _upgrade_revoked_sessions()
     _upgrade_metrics_config()
     _create_system_settings()
+    _upgrade_cluster_upgrades()
 
 
 def _upgrade_request_priority_classes_on_callers() -> None:
@@ -771,6 +773,7 @@ def _drop_system_settings() -> None:
 
 
 def downgrade() -> None:
+    _downgrade_cluster_upgrades()
     _drop_system_settings()
     _downgrade_metrics_config()
     _downgrade_revoked_sessions()
@@ -1607,3 +1610,149 @@ def _downgrade_video_usage_schema() -> None:
         op.drop_table('video_usage_jobs')
 
     _downgrade_video_operation_enum()
+
+
+def _upgrade_cluster_upgrades() -> None:
+    if not table_exists('cluster_upgrade_runs'):
+        op.create_table(
+            'cluster_upgrade_runs',
+            sa.Column('id', sa.Integer(), autoincrement=True, nullable=False),
+            sa.Column('created_at', gpustack.schemas.common.UTCDateTime(), nullable=False),
+            sa.Column('updated_at', gpustack.schemas.common.UTCDateTime(), nullable=False),
+            sa.Column('deleted_at', gpustack.schemas.common.UTCDateTime(), nullable=True),
+            sa.Column('cluster_id', sa.Integer(), nullable=False),
+            sa.Column('owner_principal_id', sa.Integer(), nullable=False),
+            sa.Column('phase', sa.String(length=32), nullable=False),
+            sa.Column('message', sa.Text(), nullable=True),
+            sa.Column('started_at', gpustack.schemas.common.UTCDateTime(), nullable=True),
+            sa.Column('finished_at', gpustack.schemas.common.UTCDateTime(), nullable=True),
+            sa.Column('target_image', sa.String(length=512), nullable=False),
+            sa.Column('target_version', sa.String(length=128), nullable=False),
+            sa.Column('options', sa.JSON(), nullable=True),
+            sa.Column('apply_params', sa.JSON(), nullable=True),
+            sa.Column('image_override_before', sa.String(length=512), nullable=True),
+            sa.Column('image_override_after', sa.String(length=512), nullable=True),
+            sa.Column('k8s', sa.JSON(), nullable=True),
+            sa.Column('counts', sa.JSON(), nullable=True),
+            sa.Column('triggered_by', sa.JSON(), nullable=True),
+            sa.ForeignKeyConstraint(['cluster_id'], ['clusters.id'], ondelete='CASCADE'),
+            sa.ForeignKeyConstraint(['owner_principal_id'], ['principals.id']),
+            sa.PrimaryKeyConstraint('id'),
+        )
+    if table_exists('cluster_upgrade_runs') and not index_exists(
+        'cluster_upgrade_runs', 'ix_cluster_upgrade_runs_cluster_id_id'
+    ):
+        op.create_index(
+            'ix_cluster_upgrade_runs_cluster_id_id',
+            'cluster_upgrade_runs',
+            ['cluster_id', 'id'],
+            unique=False,
+        )
+
+    if not table_exists('cluster_upgrade_attempts'):
+        op.create_table(
+            'cluster_upgrade_attempts',
+            sa.Column('id', sa.Integer(), autoincrement=True, nullable=False),
+            sa.Column('created_at', gpustack.schemas.common.UTCDateTime(), nullable=False),
+            sa.Column('updated_at', gpustack.schemas.common.UTCDateTime(), nullable=False),
+            sa.Column('deleted_at', gpustack.schemas.common.UTCDateTime(), nullable=True),
+            sa.Column('run_id', sa.Integer(), nullable=False),
+            sa.Column('cluster_id', sa.Integer(), nullable=False),
+            sa.Column('owner_principal_id', sa.Integer(), nullable=False),
+            sa.Column('worker_id', sa.Integer(), nullable=True),
+            sa.Column('worker_name', sa.String(length=255), nullable=False),
+            sa.Column('request_id', sa.String(length=64), nullable=False),
+            sa.Column('phase', sa.String(length=32), nullable=False),
+            sa.Column('reason', sa.String(length=64), nullable=True),
+            sa.Column('message', sa.Text(), nullable=True),
+            sa.Column('started_at', gpustack.schemas.common.UTCDateTime(), nullable=True),
+            sa.Column('finished_at', gpustack.schemas.common.UTCDateTime(), nullable=True),
+            sa.Column('from_version', sa.String(length=128), nullable=True),
+            sa.Column('capability', sa.String(length=64), nullable=True),
+            sa.Column('maintenance_before', sa.JSON(), nullable=True),
+            sa.ForeignKeyConstraint(
+                ['run_id'], ['cluster_upgrade_runs.id'], ondelete='CASCADE'
+            ),
+            sa.ForeignKeyConstraint(['cluster_id'], ['clusters.id'], ondelete='CASCADE'),
+            sa.ForeignKeyConstraint(['owner_principal_id'], ['principals.id']),
+            sa.ForeignKeyConstraint(['worker_id'], ['workers.id'], ondelete='SET NULL'),
+            sa.PrimaryKeyConstraint('id'),
+            sa.UniqueConstraint(
+                'request_id', name='uq_cluster_upgrade_attempts_request_id'
+            ),
+        )
+    if table_exists('cluster_upgrade_attempts'):
+        for idx_name, cols in (
+            ('ix_cluster_upgrade_attempts_run_id_phase', ['run_id', 'phase']),
+            ('ix_cluster_upgrade_attempts_worker_id_phase', ['worker_id', 'phase']),
+        ):
+            if not index_exists('cluster_upgrade_attempts', idx_name):
+                op.create_index(
+                    idx_name, 'cluster_upgrade_attempts', cols, unique=False
+                )
+
+    if table_exists('clusters'):
+        if not column_exists('clusters', 'upgrade_phase'):
+            op.add_column(
+                'clusters', sa.Column('upgrade_phase', sa.String(length=32), nullable=True)
+            )
+        if not column_exists('clusters', 'active_upgrade_id'):
+            op.add_column(
+                'clusters', sa.Column('active_upgrade_id', sa.Integer(), nullable=True)
+            )
+        if (
+            table_exists('cluster_upgrade_runs')
+            and 'fk_clusters_active_upgrade_id' not in foreign_key_names('clusters')
+        ):
+            with op.batch_alter_table('clusters', schema=None) as batch_op:
+                batch_op.create_foreign_key(
+                    'fk_clusters_active_upgrade_id',
+                    'cluster_upgrade_runs',
+                    ['active_upgrade_id'],
+                    ['id'],
+                    ondelete='SET NULL',
+                )
+
+    if table_exists('workers'):
+        need_cap = not column_exists('workers', 'upgrade_capability')
+        need_phase = not column_exists('workers', 'upgrade_phase')
+        if (need_cap or need_phase) and is_opengauss(op.get_bind()):
+            op.execute(sa.text(worker_after_drop_view_stmt_postgres))
+        if need_cap:
+            op.add_column(
+                'workers',
+                sa.Column('upgrade_capability', sa.String(length=64), nullable=True),
+            )
+        if need_phase:
+            op.add_column(
+                'workers',
+                sa.Column('upgrade_phase', sa.String(length=32), nullable=True),
+            )
+
+
+def _downgrade_cluster_upgrades() -> None:
+    if table_exists('workers'):
+        has_phase = column_exists('workers', 'upgrade_phase')
+        has_cap = column_exists('workers', 'upgrade_capability')
+        if (has_phase or has_cap) and is_opengauss(op.get_bind()):
+            op.execute(sa.text(worker_after_drop_view_stmt_postgres))
+        if has_phase:
+            op.drop_column('workers', 'upgrade_phase')
+        if has_cap:
+            op.drop_column('workers', 'upgrade_capability')
+
+    if table_exists('clusters'):
+        if 'fk_clusters_active_upgrade_id' in foreign_key_names('clusters'):
+            with op.batch_alter_table('clusters', schema=None) as batch_op:
+                batch_op.drop_constraint(
+                    'fk_clusters_active_upgrade_id', type_='foreignkey'
+                )
+        if column_exists('clusters', 'active_upgrade_id'):
+            op.drop_column('clusters', 'active_upgrade_id')
+        if column_exists('clusters', 'upgrade_phase'):
+            op.drop_column('clusters', 'upgrade_phase')
+
+    if table_exists('cluster_upgrade_attempts'):
+        op.drop_table('cluster_upgrade_attempts')
+    if table_exists('cluster_upgrade_runs'):
+        op.drop_table('cluster_upgrade_runs')

@@ -35,7 +35,6 @@ from gpustack.schemas.clusters import CloudCredential
 from gpustack.schemas.principals import OrgRole, PrincipalType
 from tests.routes.test_tenant_isolation_matrix import RUNTIME_ISOLATION_COVERED_TABLES
 
-
 # Non-admin routes mounted on v1_base_router whose handlers intentionally do not
 # take a TenantContext parameter (nor a route-local sub-dependency using one).
 # Adding a new non-tenant handler under v1_base_router requires explicit review
@@ -104,6 +103,11 @@ AUDITED_SPECIALIZED_TENANT_TABLES: FrozenSet[str] = frozenset(
         "non_admin_user_models",
         # Internal authentication table (never exposed through CRUD routes).
         "user_passwords",
+        # Cluster upgrade sub-resource tables (accessed via cluster-scoped
+        # /v2/clusters/{id}/upgrade endpoints and covered by dedicated
+        # cross-tenant isolation tests in tests/routes/test_cluster_upgrade.py).
+        "cluster_upgrade_runs",
+        "cluster_upgrade_attempts",
     }
 )
 
