@@ -15,6 +15,7 @@ def _setup_runtime_commands(subparsers: argparse._SubParsersAction) -> None:
     from gpustack.cmd.prerun import setup_prerun_cmd
     from gpustack.cmd.usage_ingest import setup_usage_ingest_cmd
     from gpustack.cmd.trace_ingest import setup_trace_ingest_cmd
+    from gpustack.cmd.upgrade_helper import setup_upgrade_helper_cmd
 
     setup_start_cmd(subparsers)
     setup_reload_config_cmd(subparsers)
@@ -24,6 +25,7 @@ def _setup_runtime_commands(subparsers: argparse._SubParsersAction) -> None:
     setup_prerun_cmd(subparsers)
     setup_usage_ingest_cmd(subparsers)
     setup_trace_ingest_cmd(subparsers)
+    setup_upgrade_helper_cmd(subparsers)
     setup_reset_admin_password_cmd(subparsers)
 
 
