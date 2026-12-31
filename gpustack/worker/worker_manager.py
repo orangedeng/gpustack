@@ -47,6 +47,7 @@ class WorkerManager:
     _clientset: Optional[ClientSet] = None
     _registration_client: WorkerRegistrationClient
     _status_client: WorkerStatusClient
+    _upgrade_manager: Optional[DockerUpgradeManager] = None
 
     def __init__(
         self,
