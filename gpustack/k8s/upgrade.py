@@ -326,23 +326,116 @@ async def create_helper_pod(
     )
 
 
-async def has_active_helper_pod(
+@dataclass
+class ActiveHelperPodInfo:
+    """Status snapshot of an active (Pending or Running) upgrade helper Pod."""
+
+    name: str
+    phase: str
+    waiting_reason: Optional[str] = None
+    waiting_message: Optional[str] = None
+    is_container_creating: bool = False
+
+
+def _extract_pod_waiting_info(pod: Any) -> Tuple[Optional[str], Optional[str], bool]:
+    status = getattr(pod, "status", None)
+    statuses = list(getattr(status, "container_statuses", None) or []) + list(
+        getattr(status, "init_container_statuses", None) or []
+    )
+    for cs in statuses:
+        waiting = getattr(getattr(cs, "state", None), "waiting", None)
+        reason = getattr(waiting, "reason", None)
+        if reason:
+            msg = getattr(waiting, "message", None)
+            return (
+                str(reason),
+                (str(msg) if msg else None),
+                reason == "ContainerCreating",
+            )
+    return None, None, False
+
+
+async def get_active_helper_pod(
     api_client: k8s_client.ApiClient,
     namespace: str,
     run_id: int,
-) -> bool:
-    """Return True if a Pending or Running helper Pod exists for ``run_id``."""
+) -> Optional[ActiveHelperPodInfo]:
+    """Return status info for an active Pending or Running helper Pod, if any."""
     core_api = k8s_client.CoreV1Api(api_client)
     selector = f"{UPGRADE_HELPER_LABEL}=true,{UPGRADE_RUN_ID_LABEL}={run_id}"
     pod_list = await core_api.list_namespaced_pod(
         namespace=namespace,
         label_selector=selector,
     )
+    active: Optional[ActiveHelperPodInfo] = None
     for pod in getattr(pod_list, "items", None) or []:
         phase = getattr(getattr(pod, "status", None), "phase", None)
-        if phase in ("Pending", "Running"):
-            return True
-    return False
+        if phase not in ("Pending", "Running"):
+            continue
+        name = getattr(getattr(pod, "metadata", None), "name", None) or ""
+        waiting_reason, waiting_message, is_creating = _extract_pod_waiting_info(pod)
+        info = ActiveHelperPodInfo(
+            name=name,
+            phase=str(phase),
+            waiting_reason=waiting_reason,
+            waiting_message=waiting_message,
+            is_container_creating=is_creating,
+        )
+        if phase == "Running":
+            return info
+        active = info
+    return active
+
+
+async def has_active_helper_pod(
+    api_client: k8s_client.ApiClient,
+    namespace: str,
+    run_id: int,
+) -> bool:
+    """Return True if a Pending or Running helper Pod exists for ``run_id``."""
+    return (await get_active_helper_pod(api_client, namespace, run_id)) is not None
+
+
+async def delete_helper_pod(
+    api_client: k8s_client.ApiClient,
+    namespace: str,
+    pod_name: str,
+) -> None:
+    """Delete an upgrade helper Pod, ignoring 404 Not Found."""
+    core_api = k8s_client.CoreV1Api(api_client)
+    try:
+        await core_api.delete_namespaced_pod(name=pod_name, namespace=namespace)
+    except ApiException as exc:
+        if exc.status != 404:
+            raise
+
+
+async def read_pod_event_reason(
+    api_client: k8s_client.ApiClient,
+    namespace: str,
+    pod_name: str,
+    max_bytes: int = MAX_LOG_TAIL_BYTES,
+) -> str:
+    """Read the latest Kubernetes Event reason/message for a Pod if permitted."""
+    core_api = k8s_client.CoreV1Api(api_client)
+    try:
+        events = await core_api.list_namespaced_event(
+            namespace=namespace,
+            field_selector=f"involvedObject.name={pod_name}",
+        )
+        items = getattr(events, "items", None) or []
+        if not items:
+            return ""
+        last = items[-1]
+        reason = getattr(last, "reason", None) or ""
+        message = getattr(last, "message", None) or ""
+        combined = f"{reason}: {message}".strip(": ")
+        return truncate_log_tail(combined, max_bytes=max_bytes)
+    except Exception as exc:
+        logger.debug(
+            "Could not read events for pod %s/%s: %s", namespace, pod_name, exc
+        )
+        return ""
 
 
 async def verify_prepull_pods_ready(

@@ -11,7 +11,7 @@ from sqlalchemy.orm import sessionmaker
 from sqlmodel import SQLModel
 from sqlmodel.ext.asyncio.session import AsyncSession
 
-from gpustack.k8s.upgrade import BootstrapApplyResult
+from gpustack.k8s.upgrade import ActiveHelperPodInfo, BootstrapApplyResult
 from gpustack.schemas.cluster_upgrades import (
     ClusterUpgradeAttempt,
     ClusterUpgradeAttemptPhase,
@@ -25,6 +25,7 @@ from gpustack.schemas.principals import Principal, PrincipalType
 from gpustack.schemas.workers import Maintenance, Worker, WorkerStateEnum
 from gpustack.server.cluster_upgrade import (
     ATTEMPT_TIMEOUT_SECONDS,
+    HELPER_SILENT_TIMEOUT_SECONDS,
     HELPER_STALE_SECONDS,
     PENDING_TIMEOUT_SECONDS,
     READY_HOLD_SECONDS,
@@ -405,6 +406,7 @@ async def test_k8s_full_lifecycle_prepull_override_helm_batch_ready_60s_and_rest
 @pytest.mark.asyncio
 async def test_helper_2min_watchdog_recreates_helper_pod(db_session, monkeypatch):
     org, cluster, workers, now = await _seed_k8s_cluster(db_session)
+    stale_seen_at = (now - timedelta(seconds=HELPER_STALE_SECONDS + 10)).isoformat()
     run = ClusterUpgradeRun(
         cluster_id=cluster.id,
         owner_principal_id=org.id,
@@ -415,9 +417,8 @@ async def test_helper_2min_watchdog_recreates_helper_pod(db_session, monkeypatch
         apply_params={"server_url": "http://server:30080"},
         k8s={
             "namespace": "gpustack-system",
-            "helper_seen_at": (
-                now - timedelta(seconds=HELPER_STALE_SECONDS + 10)
-            ).isoformat(),
+            "helper_pod_name": "gpustack-upgrade-helper-old",
+            "helper_seen_at": stale_seen_at,
         },
     )
     db_session.add(run)
@@ -440,10 +441,190 @@ async def test_helper_2min_watchdog_recreates_helper_pod(db_session, monkeypatch
     monkeypatch.setattr(
         "gpustack.server.cluster_upgrade.create_helper_pod", recreate_mock
     )
+    active_pod_mock = AsyncMock(
+        return_value=ActiveHelperPodInfo(
+            name="gpustack-upgrade-helper-old",
+            phase="Pending",
+            waiting_reason="ContainerCreating",
+            is_container_creating=True,
+        )
+    )
+    monkeypatch.setattr(
+        "gpustack.server.cluster_upgrade.get_active_helper_pod", active_pod_mock
+    )
+
     ctrl = _make_controller()
+    # Active helper Pod exists at 2 min silence -> do NOT recreate; record helper_silent_since.
     await ctrl.reconcile_cluster_run(db_session, cluster, run, now=now)
+    recreate_mock.assert_not_awaited()
+    assert run.k8s["helper_silent_since"] == now.isoformat()
+    assert run.k8s["helper_seen_at"] == stale_seen_at
+
+    # Subsequent tick before 30 min -> still do NOT recreate or overwrite helper_silent_since.
+    await ctrl.reconcile_cluster_run(
+        db_session, cluster, run, now=now + timedelta(minutes=5)
+    )
+    recreate_mock.assert_not_awaited()
+    assert run.k8s["helper_silent_since"] == now.isoformat()
+
+    # Once no active Pending/Running Pod exists -> recreate and clear helper_silent_since.
+    active_pod_mock.return_value = None
+    t_recreate = now + timedelta(minutes=6)
+    await ctrl.reconcile_cluster_run(db_session, cluster, run, now=t_recreate)
     recreate_mock.assert_awaited_once()
     assert run.k8s["helper_pod_name"] == "gpustack-upgrade-helper-new"
+    assert "helper_silent_since" not in run.k8s
+    assert run.k8s["helper_seen_at"] == t_recreate.isoformat()
+
+
+@pytest.mark.asyncio
+async def test_helper_pending_silent_30min_fails_run_with_pull_reason(
+    db_session, monkeypatch
+):
+    org, cluster, workers, now = await _seed_k8s_cluster(db_session)
+    silent_since = now - timedelta(seconds=HELPER_SILENT_TIMEOUT_SECONDS + 5)
+    run = ClusterUpgradeRun(
+        cluster_id=cluster.id,
+        owner_principal_id=org.id,
+        phase=ClusterUpgradeRunPhase.PREPULLING.value,
+        target_image="gpustack/gpustack:v2.4.0",
+        target_version="v2.4.0",
+        started_at=silent_since - timedelta(minutes=2),
+        apply_params={"server_url": "http://server:30080"},
+        k8s={
+            "namespace": "gpustack-system",
+            "helper_pod_name": "gpustack-upgrade-helper-pending",
+            "helper_seen_at": (silent_since - timedelta(minutes=2)).isoformat(),
+            "helper_silent_since": silent_since.isoformat(),
+        },
+    )
+    db_session.add(run)
+    await db_session.flush()
+    cluster.active_upgrade_id = run.id
+    db_session.add(
+        ClusterUpgradeAttempt(
+            run_id=run.id,
+            cluster_id=cluster.id,
+            owner_principal_id=org.id,
+            worker_id=workers[0].id,
+            worker_name=workers[0].name,
+            request_id="req-pending-helper",
+            phase=ClusterUpgradeAttemptPhase.PREPULLING.value,
+        )
+    )
+    await db_session.commit()
+
+    recreate_mock = AsyncMock(return_value="should-not-be-created")
+    delete_mock = AsyncMock()
+    monkeypatch.setattr(
+        "gpustack.server.cluster_upgrade.create_helper_pod", recreate_mock
+    )
+    monkeypatch.setattr(
+        "gpustack.server.cluster_upgrade.delete_helper_pod", delete_mock
+    )
+    monkeypatch.setattr(
+        "gpustack.server.cluster_upgrade.get_active_helper_pod",
+        AsyncMock(
+            return_value=ActiveHelperPodInfo(
+                name="gpustack-upgrade-helper-pending",
+                phase="Pending",
+                waiting_reason="ImagePullBackOff",
+                waiting_message="Back-off pulling image gpustack/gpustack:v2.4.0",
+                is_container_creating=False,
+            )
+        ),
+    )
+    monkeypatch.setattr(
+        "gpustack.server.cluster_upgrade.read_pod_event_reason",
+        AsyncMock(return_value="Failed: ErrImagePull manifest unknown"),
+    )
+
+    ctrl = _make_controller()
+    await ctrl.reconcile_cluster_run(db_session, cluster, run, now=now)
+
+    recreate_mock.assert_not_awaited()
+    delete_mock.assert_not_awaited()
+    assert run.phase == ClusterUpgradeRunPhase.FAILED.value
+    assert run.k8s["reason"] == "helper_unavailable"
+    assert "helper_unavailable" in (run.message or "")
+    assert "ImagePullBackOff" in (run.message or "")
+    assert "ErrImagePull manifest unknown" in (run.message or "")
+    assert cluster.active_upgrade_id is None
+    assert cluster.upgrade_phase == ClusterUpgradeRunPhase.FAILED.value
+
+
+@pytest.mark.asyncio
+async def test_helper_running_silent_30min_deletes_and_recreates_pod(
+    db_session, monkeypatch
+):
+    org, cluster, workers, now = await _seed_k8s_cluster(db_session)
+    silent_since = now - timedelta(seconds=HELPER_SILENT_TIMEOUT_SECONDS + 5)
+    run = ClusterUpgradeRun(
+        cluster_id=cluster.id,
+        owner_principal_id=org.id,
+        phase=ClusterUpgradeRunPhase.PREPULLING.value,
+        target_image="gpustack/gpustack:v2.4.0",
+        target_version="v2.4.0",
+        started_at=silent_since - timedelta(minutes=2),
+        apply_params={"server_url": "http://server:30080"},
+        k8s={
+            "namespace": "gpustack-system",
+            "helper_pod_name": "gpustack-upgrade-helper-stuck",
+            "helper_seen_at": (silent_since - timedelta(minutes=2)).isoformat(),
+            "helper_silent_since": silent_since.isoformat(),
+        },
+    )
+    db_session.add(run)
+    await db_session.flush()
+    cluster.active_upgrade_id = run.id
+    db_session.add(
+        ClusterUpgradeAttempt(
+            run_id=run.id,
+            cluster_id=cluster.id,
+            owner_principal_id=org.id,
+            worker_id=workers[0].id,
+            worker_name=workers[0].name,
+            request_id="req-running-helper",
+            phase=ClusterUpgradeAttemptPhase.PREPULLING.value,
+        )
+    )
+    await db_session.commit()
+
+    delete_mock = AsyncMock()
+    recreate_mock = AsyncMock(return_value="gpustack-upgrade-helper-reborn")
+    monkeypatch.setattr(
+        "gpustack.server.cluster_upgrade.delete_helper_pod", delete_mock
+    )
+    monkeypatch.setattr(
+        "gpustack.server.cluster_upgrade.create_helper_pod", recreate_mock
+    )
+    monkeypatch.setattr(
+        "gpustack.server.cluster_upgrade.get_active_helper_pod",
+        AsyncMock(
+            return_value=ActiveHelperPodInfo(
+                name="gpustack-upgrade-helper-stuck",
+                phase="Running",
+                waiting_reason=None,
+                waiting_message=None,
+                is_container_creating=False,
+            )
+        ),
+    )
+
+    ctrl = _make_controller()
+    await ctrl.reconcile_cluster_run(db_session, cluster, run, now=now)
+
+    delete_mock.assert_awaited_once()
+    assert delete_mock.await_args.args[1:] == (
+        "gpustack-system",
+        "gpustack-upgrade-helper-stuck",
+    )
+    recreate_mock.assert_awaited_once()
+    assert run.phase == ClusterUpgradeRunPhase.PREPULLING.value
+    assert cluster.active_upgrade_id == run.id
+    assert run.k8s["helper_pod_name"] == "gpustack-upgrade-helper-reborn"
+    assert "helper_silent_since" not in run.k8s
+    assert run.k8s["helper_seen_at"] == now.isoformat()
 
 
 @pytest.mark.asyncio

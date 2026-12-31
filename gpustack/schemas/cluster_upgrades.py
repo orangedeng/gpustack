@@ -99,9 +99,11 @@ class ClusterUpgradeK8sState(BaseModel):
     previous_revision: Optional[str] = None
     template_digest: Optional[str] = None
     helper_seen_at: Optional[datetime] = None
+    helper_silent_since: Optional[datetime] = None
     helper_pod_name: Optional[str] = None
     bootstrap_pod_name: Optional[str] = None
     update_strategy: Optional[str] = None
+    reason: Optional[str] = None
     log_tail: Optional[str] = None
 
 

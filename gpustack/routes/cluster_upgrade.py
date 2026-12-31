@@ -1350,6 +1350,7 @@ async def report_cluster_upgrade_helper(
     now = _utc_now()
     k8s_meta = dict(run.k8s or {})
     k8s_meta["helper_seen_at"] = now.isoformat()
+    k8s_meta.pop("helper_silent_since", None)
     if payload.update_strategy:
         k8s_meta["update_strategy"] = payload.update_strategy
     if payload.template_digest and payload.phase != "drift":

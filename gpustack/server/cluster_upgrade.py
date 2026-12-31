@@ -18,10 +18,14 @@ from gpustack.gpu_instances.cluster_apis_util import (
 )
 from gpustack.k8s.manifest_template import TemplateConfig
 from gpustack.k8s.upgrade import (
+    ActiveHelperPodInfo,
     apply_manifest_via_bootstrap_pod,
     check_bootstrap_status,
     create_helper_pod,
+    delete_helper_pod,
+    get_active_helper_pod,
     has_active_helper_pod,
+    read_pod_event_reason,
     truncate_log_tail,
     verify_prepull_pods_ready,
 )
@@ -58,6 +62,7 @@ logger = logging.getLogger(__name__)
 
 PENDING_TIMEOUT_SECONDS = 600
 HELPER_STALE_SECONDS = 120
+HELPER_SILENT_TIMEOUT_SECONDS = 1800
 ATTEMPT_TIMEOUT_SECONDS = 1200
 READY_HOLD_SECONDS = 60
 DOCKER_PREPULL_CONCURRENCY = 3
@@ -379,9 +384,18 @@ class ClusterUpgradeController:
         run: ClusterUpgradeRun,
         message: str,
         now: datetime,
+        *,
+        reason: Optional[str] = None,
     ) -> None:
         run.phase = ClusterUpgradeRunPhase.FAILED.value
-        run.message = truncate_log_tail(message)
+        if reason:
+            k8s_meta = dict(run.k8s or {})
+            k8s_meta["reason"] = reason
+            run.k8s = k8s_meta
+            full_message = f"{reason}: {message}" if message else reason
+        else:
+            full_message = message
+        run.message = truncate_log_tail(full_message)
         run.finished_at = now
         cluster.active_upgrade_id = None
         cluster.upgrade_phase = ClusterUpgradeRunPhase.FAILED.value
@@ -453,27 +467,10 @@ class ClusterUpgradeController:
                 restore_worker_maintenance_if_owned(worker, attempt)
                 worker.upgrade_phase = ClusterUpgradeAttemptPhase.COMPLETED.value
 
-    async def _ensure_helper_alive_if_stale(
-        self,
-        cluster: Cluster,
-        run: ClusterUpgradeRun,
-        latest_attempts: Sequence[ClusterUpgradeAttempt],
-        now: datetime,
-    ) -> None:
-        """Recreate the K8s helper Pod if no report has been seen for 2 minutes."""
-        if cluster.provider != ClusterProvider.Kubernetes:
-            return
-        k8s_meta = dict(run.k8s or {})
-        last_seen = _parse_iso(k8s_meta.get("helper_seen_at")) or _as_utc(
-            run.started_at
-        )
-        if last_seen is None:
-            return
-        if (now - last_seen).total_seconds() < HELPER_STALE_SECONDS:
-            return
-
-        namespace = _cluster_namespace(cluster, run)
-        node_name = next(
+    def _pick_helper_node(
+        self, latest_attempts: Sequence[ClusterUpgradeAttempt]
+    ) -> Optional[str]:
+        return next(
             (
                 a.worker_name
                 for a in latest_attempts
@@ -485,37 +482,146 @@ class ClusterUpgradeController:
             ),
             latest_attempts[0].worker_name if latest_attempts else None,
         )
+
+    @staticmethod
+    def _format_helper_unavailable_message(
+        active_pod: ActiveHelperPodInfo, event_reason: str
+    ) -> str:
+        parts: List[str] = []
+        if active_pod.waiting_reason:
+            waiting = (
+                f"{active_pod.waiting_reason}: {active_pod.waiting_message}"
+                if active_pod.waiting_message
+                else active_pod.waiting_reason
+            )
+            parts.append(waiting)
+        if event_reason:
+            parts.append(event_reason)
+        if not parts:
+            parts.append(f"helper pod {active_pod.name} stuck in {active_pod.phase}")
+        return "; ".join(parts)
+
+    async def _recreate_helper_pod(
+        self,
+        api_client,
+        *,
+        cluster: Cluster,
+        run: ClusterUpgradeRun,
+        k8s_meta: Dict[str, Any],
+        namespace: str,
+        latest_attempts: Sequence[ClusterUpgradeAttempt],
+        now: datetime,
+    ) -> None:
         server_url = (run.apply_params or {}).get("server_url") or (
             cluster.server_url or ""
         )
+        pod_name = await create_helper_pod(
+            api_client,
+            namespace=namespace,
+            cluster_id=cluster.id,
+            run_id=run.id,
+            target_image=run.target_image,
+            server_url=server_url,
+            node_name=self._pick_helper_node(latest_attempts),
+            image_pull_secrets=_image_pull_secret_names(cluster),
+        )
+        k8s_meta["helper_pod_name"] = pod_name
+        k8s_meta["helper_seen_at"] = now.isoformat()
+        k8s_meta.pop("helper_silent_since", None)
+        run.k8s = k8s_meta
+        logger.info(
+            "Recreated upgrade helper pod %s for cluster %s run %s",
+            pod_name,
+            cluster.id,
+            run.id,
+        )
+
+    async def _ensure_helper_alive_if_stale(
+        self,
+        cluster: Cluster,
+        run: ClusterUpgradeRun,
+        latest_attempts: Sequence[ClusterUpgradeAttempt],
+        now: datetime,
+    ) -> bool:
+        """Ensure the K8s helper Pod is healthy when no report has arrived for 2 minutes.
+
+        Returns True if the run was transitioned to ``failed`` and reconciliation
+        for the current phase should stop immediately.
+        """
+        if cluster.provider != ClusterProvider.Kubernetes:
+            return False
+        k8s_meta = dict(run.k8s or {})
+        last_seen = _parse_iso(k8s_meta.get("helper_seen_at")) or _as_utc(
+            run.started_at
+        )
+        if last_seen is None:
+            return False
+        if (now - last_seen).total_seconds() < HELPER_STALE_SECONDS:
+            if "helper_silent_since" in k8s_meta:
+                k8s_meta.pop("helper_silent_since", None)
+                run.k8s = k8s_meta
+            return False
+
+        namespace = _cluster_namespace(cluster, run)
         try:
             async with self._open_k8s_client(cluster) as api_client:
-                pod_name = await create_helper_pod(
+                active_pod = await get_active_helper_pod(api_client, namespace, run.id)
+                if active_pod is None:
+                    await self._recreate_helper_pod(
+                        api_client,
+                        cluster=cluster,
+                        run=run,
+                        k8s_meta=k8s_meta,
+                        namespace=namespace,
+                        latest_attempts=latest_attempts,
+                        now=now,
+                    )
+                    return False
+
+                silent_since = _parse_iso(k8s_meta.get("helper_silent_since"))
+                if silent_since is None:
+                    silent_since = now
+                    k8s_meta["helper_silent_since"] = now.isoformat()
+                    run.k8s = k8s_meta
+
+                if (now - silent_since).total_seconds() < HELPER_SILENT_TIMEOUT_SECONDS:
+                    return False
+
+                if active_pod.phase == "Pending" or active_pod.is_container_creating:
+                    event_reason = await read_pod_event_reason(
+                        api_client, namespace, active_pod.name
+                    )
+                    detail = self._format_helper_unavailable_message(
+                        active_pod, event_reason
+                    )
+                    self._fail_run(
+                        cluster,
+                        run,
+                        detail,
+                        now,
+                        reason="helper_unavailable",
+                    )
+                    return True
+
+                await delete_helper_pod(api_client, namespace, active_pod.name)
+                await self._recreate_helper_pod(
                     api_client,
+                    cluster=cluster,
+                    run=run,
+                    k8s_meta=k8s_meta,
                     namespace=namespace,
-                    cluster_id=cluster.id,
-                    run_id=run.id,
-                    target_image=run.target_image,
-                    server_url=server_url,
-                    node_name=node_name,
-                    image_pull_secrets=_image_pull_secret_names(cluster),
+                    latest_attempts=latest_attempts,
+                    now=now,
                 )
-            k8s_meta["helper_pod_name"] = pod_name
-            k8s_meta["helper_seen_at"] = now.isoformat()
-            run.k8s = k8s_meta
-            logger.info(
-                "Recreated upgrade helper pod %s for cluster %s run %s",
-                pod_name,
-                cluster.id,
-                run.id,
-            )
+                return False
         except Exception as exc:
             logger.warning(
-                "Failed to recreate upgrade helper pod for cluster %s run %s: %s",
+                "Failed to check or recreate upgrade helper pod for cluster %s run %s: %s",
                 cluster.id,
                 run.id,
                 exc,
             )
+            return False
 
     async def _reconcile_pending(
         self,
@@ -765,7 +871,8 @@ class ClusterUpgradeController:
             )
             return
 
-        await self._ensure_helper_alive_if_stale(cluster, run, latest_attempts, now)
+        if await self._ensure_helper_alive_if_stale(cluster, run, latest_attempts, now):
+            return
 
         still_prepulling = any(
             a.phase
@@ -889,7 +996,8 @@ class ClusterUpgradeController:
         workers_by_id: Dict[int, Worker],
         now: datetime,
     ) -> None:
-        await self._ensure_helper_alive_if_stale(cluster, run, latest_attempts, now)
+        if await self._ensure_helper_alive_if_stale(cluster, run, latest_attempts, now):
+            return
 
         for attempt in latest_attempts:
             if attempt.phase in (
@@ -989,7 +1097,8 @@ class ClusterUpgradeController:
         workers_by_id: Dict[int, Worker],
         now: datetime,
     ) -> None:
-        await self._ensure_helper_alive_if_stale(cluster, run, latest_attempts, now)
+        if await self._ensure_helper_alive_if_stale(cluster, run, latest_attempts, now):
+            return
 
         k8s_meta = dict(run.k8s or {})
         retried_prepull_ids = set(k8s_meta.get("retried_prepull_ids") or [])
