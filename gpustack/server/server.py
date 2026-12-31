@@ -69,6 +69,7 @@ from gpustack.schemas.config import GatewayModeEnum
 from gpustack.config import registration
 from gpustack.server.pd.mode_catalog import load_pd_modes
 from gpustack.utils.observation import mark_observation_start
+from gpustack.server.cluster_upgrade import ClusterUpgradeController
 from gpustack.server.controllers import (
     CacheServiceController,
     ModelController,
@@ -597,6 +598,7 @@ class Server:
             WorkerController(self._config),
             ModelFileController(),
             ClusterController(self._config),
+            ClusterUpgradeController(self._config),
             WorkerPoolController(),
             InferenceBackendController(),
             CatalogSourceController(self._config),
