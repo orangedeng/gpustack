@@ -231,6 +231,9 @@ def build_chart_values(config: TemplateConfig) -> Dict[str, Any]:
     if data_dir:
         values["worker"]["dataDir"] = data_dir
 
+    if config.worker_upgrade_enabled:
+        values["worker"]["upgrade"] = {"enabled": True}
+
     trace_endpoint = config.env.get("GPUSTACK_TRACE_OTLP_ENDPOINT")
     if trace_endpoint:
         values["tracing"] = {"endpoint": trace_endpoint}

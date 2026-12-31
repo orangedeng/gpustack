@@ -13,7 +13,6 @@ from gpustack.schemas.clusters import (
 )
 from gpustack_runtime.detector import ManufacturerEnum
 
-
 _DEFAULT_OPERATOR_IMAGE = f"gpustack/gpustack-operator:{__operator_version__}"
 _DEFAULT_CONTAINER_NAMESPACE = "gpustack"
 _DEFAULT_CLUSTER_NAMESPACE = "gpustack-system"
@@ -100,6 +99,9 @@ class TemplateConfig(ClusterRegistrationTokenPublic):
     # Fall back to the built-in defaults when the cluster doesn't override them.
     worker_port: int = 10150
     worker_metrics_port: int = 10151
+    # Whether worker DaemonSets should use OnDelete updateStrategy for
+    # controlled per-node upgrades.
+    worker_upgrade_enabled: bool = False
     # Pre-computed Secret render data, one per K8sOptions.image_credentials
     # entry. Both image_pull_secrets.jinja (Secret resource) and the
     # daemonset.jinja imagePullSecrets reference iterate this list, so the

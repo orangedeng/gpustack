@@ -1432,6 +1432,65 @@ async def get_registration_token(
     return get_registration_from_cluster(request, cluster)
 
 
+def _resolve_manifest_worker_selection(
+    cluster: Cluster,
+    runtime: Optional[List[ManufacturerEnum]],
+    disable_cpu_worker: Optional[bool],
+) -> Tuple[Optional[List[ManufacturerEnum]], bool]:
+    """Resolve effective runtimes and CPU worker flag by priority:
+    explicit query params > persisted k8s_options > defaults.
+    """
+    stored_k8s = cluster.k8s_options
+    if runtime is not None:
+        effective_runtimes: Optional[List[ManufacturerEnum]] = runtime
+    elif stored_k8s is not None and stored_k8s.gpu_vendors is not None:
+        effective_runtimes = []
+        for vendor in stored_k8s.gpu_vendors:
+            try:
+                effective_runtimes.append(ManufacturerEnum(vendor))
+            except ValueError:
+                continue
+    else:
+        effective_runtimes = None
+
+    if disable_cpu_worker is not None:
+        effective_cpu_worker_enabled = not disable_cpu_worker
+    elif stored_k8s is not None and stored_k8s.cpu_worker_enabled is not None:
+        effective_cpu_worker_enabled = stored_k8s.cpu_worker_enabled
+    else:
+        effective_cpu_worker_enabled = True
+
+    return effective_runtimes, effective_cpu_worker_enabled
+
+
+async def _persist_manifest_worker_selection(
+    session: AsyncSession,
+    cluster: Cluster,
+    runtime: Optional[List[ManufacturerEnum]],
+    disable_cpu_worker: Optional[bool],
+) -> None:
+    """Persist explicitly provided manifest query params onto cluster.k8s_options."""
+    if (runtime is None and disable_cpu_worker is None) or not isinstance(
+        cluster, Cluster
+    ):
+        return
+    updated_k8s = (cluster.k8s_options or K8sOptions()).model_copy(deep=True)
+    changed = False
+    if runtime is not None:
+        vendors = sorted({r.value for r in runtime if r != ManufacturerEnum.UNKNOWN})
+        if updated_k8s.gpu_vendors != vendors:
+            updated_k8s.gpu_vendors = vendors
+            changed = True
+    if disable_cpu_worker is not None:
+        cpu_enabled = not disable_cpu_worker
+        if updated_k8s.cpu_worker_enabled != cpu_enabled:
+            updated_k8s.cpu_worker_enabled = cpu_enabled
+            changed = True
+    if changed:
+        cluster.k8s_options = updated_k8s
+        await cluster.save(session=session)
+
+
 @router.get("/{id}/manifests")
 async def get_cluster_manifests(
     request: Request,
@@ -1447,8 +1506,8 @@ async def get_cluster_manifests(
             "`disable_cpu_worker` turns it off."
         ),
     ),
-    disable_cpu_worker: bool = Query(
-        False,
+    disable_cpu_worker: Optional[bool] = Query(
+        None,
         description=(
             "Leave the CPU worker DaemonSet out of the manifest. It covers the "
             "nodes no GPU runtime claims, so this is what keeps workers off the "
@@ -1489,6 +1548,16 @@ async def get_cluster_manifests(
     if not k8s_options.operator_image:
         k8s_options.operator_image = cfg.operator_image
 
+    effective_runtimes, effective_cpu_worker_enabled = (
+        _resolve_manifest_worker_selection(cluster, runtime, disable_cpu_worker)
+    )
+
+    worker_upgrade_enabled = False
+    if isinstance(cluster, Cluster):
+        from gpustack.server.cluster_upgrade_utils import should_enable_upgrade_gate
+
+        worker_upgrade_enabled = await should_enable_upgrade_gate(session, cluster)
+
     # Only forward worker ports when the cluster explicitly overrides them;
     # otherwise let TemplateConfig fall back to its own defaults rather than
     # duplicating the default constants here.
@@ -1496,11 +1565,12 @@ async def get_cluster_manifests(
     config_kwargs = {
         "registration": get_registration_from_cluster(request, cluster),
         "cluster_owner_principal_identifier": principal_namespace_identifier(principal),
-        "runtimes": runtime,
-        "cpu_worker_enabled": not disable_cpu_worker,
+        "runtimes": effective_runtimes,
+        "cpu_worker_enabled": effective_cpu_worker_enabled,
         "k8s_options": k8s_options,
         "system_default_container_registry": cluster.system_default_container_registry
         or effective_registry(cfg),
+        "worker_upgrade_enabled": worker_upgrade_enabled,
     }
     if worker_config:
         if worker_config.worker_port is not None:
@@ -1529,6 +1599,10 @@ async def get_cluster_manifests(
         # rather than deeper because this is where a cluster record becomes a
         # request.
         raise InvalidException(message=str(e))
+
+    await _persist_manifest_worker_selection(
+        session, cluster, runtime, disable_cpu_worker
+    )
     return Response(
         content=yaml_content,
         media_type="application/x-yaml",
