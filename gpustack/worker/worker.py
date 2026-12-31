@@ -586,6 +586,9 @@ class Worker:
         )
         app.state.config = self._config
         app.state.token = read_worker_token(self._config.data_dir)
+        app.state.readiness_check = (
+            lambda: self._worker_manager.last_status_sync_monotonic is not None
+        )
         app.state.worker_ip_getter = self.worker_ip
         app.state.serve_manager = self._serve_manager
         app.state.get_instance_endpoint_by_model_instance_id = (

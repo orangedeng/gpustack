@@ -439,6 +439,11 @@ higressPlugins:
     pullPolicy: IfNotPresent
 worker:
   enabled: false
+  # Upgrade gate controlled by GPUStack server during managed Kubernetes
+  # cluster upgrades. When true, all worker DaemonSets switch updateStrategy to
+  # OnDelete so the upgrade helper replaces worker pods one node at a time.
+  upgrade:
+    enabled: false
   # Address of the GPUStack server the workers register with, e.g.
   # `http://gpustack.example.com:30080`.
   #

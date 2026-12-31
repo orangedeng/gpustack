@@ -1,4 +1,4 @@
-from fastapi import APIRouter
+from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse
 
 from gpustack.extension import resolve_version_info
@@ -17,8 +17,14 @@ async def healthz():
     return "ok"
 
 
-@router.get("/readyz")
-async def readyz():
+@router.get(
+    "/readyz",
+    responses={503: {"description": "The process is not ready yet"}},
+)
+async def readyz(request: Request):
+    readiness_check = getattr(request.app.state, "readiness_check", None)
+    if callable(readiness_check) and not readiness_check():
+        return JSONResponse(status_code=503, content="not ready")
     return "ok"
 
 

@@ -2673,3 +2673,64 @@ class TestWorkerOperatorSettingsAccess:
             and d["roleRef"]["name"] == role["metadata"]["name"]
         )
         assert binding["subjects"][0]["name"] == "gpustack-worker"
+
+
+class TestWorkerUpgradeGate:
+    """``worker.upgrade.enabled`` derives updateStrategy across every worker DaemonSet."""
+
+    @staticmethod
+    def _worker_daemonsets(docs: list[dict]) -> list[dict]:
+        return [
+            d
+            for d in docs
+            if d["kind"] == "DaemonSet"
+            and (
+                d["metadata"]["name"] == "gpustack-worker"
+                or d["metadata"]["name"].startswith("gpustack-worker-")
+            )
+        ]
+
+    def test_default_uses_rolling_update_and_termination_grace(self):
+        docs = render(
+            *WORKER_ONLY,
+            *SERVER_AND_TOKEN,
+            "--set",
+            "worker.gpuVendors={nvidia,amd}",
+        )
+        daemonsets = self._worker_daemonsets(docs)
+        assert len(daemonsets) == 3
+        for ds in daemonsets:
+            assert ds["spec"]["updateStrategy"] == {
+                "type": "RollingUpdate",
+                "rollingUpdate": {"maxSurge": 0, "maxUnavailable": 1},
+            }
+            pod_spec = ds["spec"]["template"]["spec"]
+            assert pod_spec["terminationGracePeriodSeconds"] == 45
+            worker_container = next(
+                c for c in pod_spec["containers"] if c["name"] == "gpustack-worker"
+            )
+            assert worker_container["readinessProbe"]["httpGet"]["path"] == "/readyz"
+
+    def test_upgrade_enabled_switches_all_worker_daemonsets_to_on_delete(self):
+        docs = render(
+            *WORKER_ONLY,
+            *SERVER_AND_TOKEN,
+            "--set",
+            "worker.gpuVendors={nvidia,amd}",
+            "--set",
+            "worker.upgrade.enabled=true",
+        )
+        daemonsets = self._worker_daemonsets(docs)
+        assert len(daemonsets) == 3
+        for ds in daemonsets:
+            assert ds["spec"]["updateStrategy"] == {"type": "OnDelete"}
+        # The chart never renders prepull DaemonSets or upgrade helper Jobs/Roles.
+        assert not any(
+            d["kind"] == "DaemonSet" and "prepull" in d["metadata"]["name"]
+            for d in docs
+        )
+        assert not any(
+            d["kind"] in ("Job", "Role", "ClusterRole")
+            and "upgrade-helper" in d["metadata"]["name"]
+            for d in docs
+        )

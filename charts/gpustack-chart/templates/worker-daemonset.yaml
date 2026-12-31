@@ -385,6 +385,7 @@ spec:
       {{- end }}
       hostNetwork: true
       hostIPC: true
+      terminationGracePeriodSeconds: 45
       serviceAccountName: {{ $.Release.Name }}-worker
       dnsPolicy: ClusterFirstWithHostNet
       {{- /*
@@ -397,9 +398,13 @@ spec:
       runtimeClassName: {{ $manufacturer.runtimeName | quote }}
       {{- end }}
   updateStrategy:
+    {{- if ($.Values.worker.upgrade | default dict).enabled }}
+    type: OnDelete
+    {{- else }}
     rollingUpdate:
       maxSurge: 0
       maxUnavailable: 1
     type: RollingUpdate
+    {{- end }}
 {{- end }}
 {{- end }}
