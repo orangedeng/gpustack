@@ -24,6 +24,7 @@ from gpustack.utils.network import (
     is_port_reusable,
     parse_port_range,
 )
+from gpustack.worker.prerun_upgrade import maybe_run_upgrade_takeover
 from gpustack.utils.s6_services import (
     gateway_services,
     postgres_services,
@@ -64,6 +65,7 @@ def run(args: argparse.Namespace):
     try:
         cfg = parse_args(args)
         setup_logging(cfg.debug)
+        maybe_run_upgrade_takeover(cfg)
         logger.info(
             "Starting pre-run checks and setup s6-overlay configuration for GPUStack..."
         )

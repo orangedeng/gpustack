@@ -74,6 +74,17 @@ from gpustack.worker.exporter import MetricExporter
 from gpustack.worker.tools_manager import ToolsManager
 from gpustack.worker.worker_manager import WorkerManager
 from gpustack.worker.collector import WorkerStatusCollector
+from gpustack.worker.docker_upgrade import DockerSelfProbe
+from gpustack.worker.docker_upgrade_manager import DockerUpgradeManager
+from gpustack.worker.prerun_upgrade import (
+    UpgradeRollbackError,
+    WorkerTokenLockError,
+    acquire_worker_token_lock,
+    perform_rollback_to_predecessor,
+    record_worker_start_and_check_crashloop,
+    release_worker_token_lock,
+    should_rollback_registration_failure,
+)
 from gpustack.config.registration import read_worker_token
 from gpustack.config import registration
 from gpustack.gateway import init_async_k8s_config
@@ -152,12 +163,20 @@ class Worker:
 
         self._runtime_metrics_cache = defaultdict()
 
+        self._docker_self_probe = DockerSelfProbe(cfg=cfg)
+        self._upgrade_manager = DockerUpgradeManager(
+            cfg=cfg,
+            probe=self._docker_self_probe,
+        )
+        self._token_lock_fd: Optional[int] = None
+
         self._status_collector = WorkerStatusCollector(
             cfg=cfg,
             worker_ip_getter=self.worker_ip,
             worker_ifname_getter=self.worker_ifname,
             worker_id_getter=self.worker_id,
             worker_uuid_getter=self.worker_uuid,
+            docker_self_probe=self._docker_self_probe,
         )
 
         self._worker_identity_lock = Lock()
@@ -168,6 +187,10 @@ class Worker:
             is_embedded=self._is_embedded,
             collector=self._status_collector,
             on_identity_update=self._on_worker_identity_update,
+            upgrade_manager=self._upgrade_manager,
+        )
+        self._upgrade_manager.set_on_report_enqueued(
+            self._worker_manager.sync_worker_status
         )
 
         port_reservations = WorkerPortReservations()
@@ -350,6 +373,9 @@ class Worker:
             run_asyncio(self.start_async())
         except (KeyboardInterrupt, asyncio.CancelledError):
             pass
+        except (WorkerTokenLockError, UpgradeRollbackError) as e:
+            logger.error(f"Worker startup aborted: {e}")
+            raise SystemExit(1) from e
         except Exception as e:
             logger.error(f"Error serving worker APIs: {e}")
         finally:
@@ -385,12 +411,16 @@ class Worker:
         self._loop = asyncio.get_running_loop()
         add_signal_handlers_in_loop()
 
-        # Check version compatibility with server before registration
-        await self._worker_manager.check_server_version()
+        takeover_marker = record_worker_start_and_check_crashloop(self._config)
+        if not self._is_embedded:
+            self._token_lock_fd = acquire_worker_token_lock(self._config.data_dir)
 
-        await self._register()
-        self._config.reload_worker_config(self._default_config)
         try:
+            # Check version compatibility with server before registration
+            await self._worker_manager.check_server_version()
+
+            await self._register_with_takeover_rollback(takeover_marker)
+            self._config.reload_worker_config(self._default_config)
             await asyncio.to_thread(self._start_trace_proxy_if_needed)
             self.log_worker_config()
             inference_backend_manager = InferenceBackendManager(self._clientset)
@@ -497,6 +527,37 @@ class Worker:
             await asyncio.gather(*self._async_tasks)
         finally:
             await asyncio.to_thread(self._stop_trace_proxy)
+            release_worker_token_lock(self._token_lock_fd)
+            self._token_lock_fd = None
+
+    async def _register_with_takeover_rollback(
+        self, takeover_marker: Optional[Dict[str, Any]]
+    ) -> None:
+        """Register with server, rolling back to prev if registration fails for 10 min."""
+        if not takeover_marker:
+            await self._register()
+            return
+        while True:
+            try:
+                await self._register()
+                return
+            except Exception as exc:
+                if should_rollback_registration_failure(takeover_marker):
+                    msg = f"worker failed to register within 10 minutes: {exc}"
+                    logger.error("%s; rolling back to predecessor", msg)
+                    await asyncio.to_thread(
+                        perform_rollback_to_predecessor,
+                        self._config,
+                        takeover_marker,
+                        reason="rolled_back",
+                        message=msg,
+                    )
+                    raise UpgradeRollbackError(msg) from exc
+                logger.warning(
+                    "Worker registration failed after upgrade takeover; retrying: %s",
+                    exc,
+                )
+                await asyncio.sleep(5)
 
     async def _set_api_tracer(self, app: FastAPI, stack: AsyncExitStack) -> None:
         local_endpoint = self._config._local_trace_proxy_endpoint
