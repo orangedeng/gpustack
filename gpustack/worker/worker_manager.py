@@ -23,6 +23,7 @@ from gpustack.security import API_KEY_PREFIX
 from gpustack.ssl_context import make_ssl_context
 from gpustack.utils import platform
 from gpustack.worker.collector import WorkerStatusCollector
+from gpustack.worker.docker_upgrade_manager import DockerUpgradeManager
 from gpustack.config.registration import (
     registration_client,
     read_worker_token,
@@ -53,11 +54,13 @@ class WorkerManager:
         is_embedded: bool,
         collector: WorkerStatusCollector,
         on_identity_update: Optional[Callable[[Optional[Dict[str, Any]]], None]] = None,
+        upgrade_manager: Optional[DockerUpgradeManager] = None,
     ):
         self._is_embedded = is_embedded
         self._cfg = cfg
         self._collector = collector
         self._on_identity_update = on_identity_update
+        self._upgrade_manager = upgrade_manager
         self.trace_proxy_enabled = False
         self.last_status_sync_monotonic: Optional[float] = None
         worker_token = read_worker_token(self._cfg.data_dir)
@@ -83,6 +86,13 @@ class WorkerManager:
         except Exception as e:
             logger.error(f"Failed to collect status for worker: {e}")
             return
+        pending_report = (
+            self._upgrade_manager.peek_pending_report()
+            if self._upgrade_manager is not None
+            else None
+        )
+        if pending_report is not None:
+            workerStatus.upgrade_report = pending_report
         try:
             identity = self._status_client.create(workerStatus, include_identity=True)
             self.last_status_sync_monotonic = time.monotonic()
@@ -105,11 +115,35 @@ class WorkerManager:
                         f"Failed to refresh worker identity after rejection: {cb_err}"
                     )
             return
+        if pending_report is not None and self._upgrade_manager is not None:
+            self._ack_upgrade_report(pending_report)
+        self._handle_sync_identity_response(identity)
+
+    def _ack_upgrade_report(self, report: Any) -> None:
+        try:
+            self._upgrade_manager.ack_report_sent(report)
+        except Exception as exc:
+            logger.debug(f"Failed to acknowledge upgrade report: {exc}")
+
+    def _handle_sync_identity_response(
+        self, identity: Optional[Dict[str, Any]]
+    ) -> None:
         if self._on_identity_update is not None:
             try:
                 self._on_identity_update(identity)
             except Exception as e:
                 logger.debug(f"Failed to apply piggybacked worker identity: {e}")
+        if (
+            self._upgrade_manager is not None
+            and isinstance(identity, dict)
+            and identity.get("upgrade_request")
+        ):
+            try:
+                self._upgrade_manager.handle_upgrade_request(
+                    identity["upgrade_request"]
+                )
+            except Exception as exc:
+                logger.error(f"Failed to handle worker upgrade request: {exc}")
 
     async def register_with_server(
         self,

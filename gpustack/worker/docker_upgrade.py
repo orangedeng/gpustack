@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import copy
+import json
 import logging
 import os
+from pathlib import Path
 import re
 import socket
 import sys
@@ -828,3 +830,40 @@ def read_container_log_tail(
 
 def utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
+
+
+def takeover_marker_path(data_dir: str) -> Path:
+    return Path(data_dir) / TAKEOVER_MARKER_FILENAME
+
+
+def rollback_marker_path(data_dir: str) -> Path:
+    return Path(data_dir) / ROLLBACK_MARKER_FILENAME
+
+
+def read_json_marker(path: Path) -> Optional[Dict[str, Any]]:
+    """Read a JSON upgrade marker file, returning None if absent or unreadable."""
+    try:
+        if not path.exists():
+            return None
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else None
+    except Exception as exc:
+        logger.warning("Failed to read upgrade marker %s: %s", path, exc)
+        return None
+
+
+def write_json_marker(path: Path, payload: Dict[str, Any]) -> None:
+    """Atomically persist a JSON upgrade marker file."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = path.with_suffix(path.suffix + ".tmp")
+    tmp_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    os.replace(tmp_path, path)
+
+
+def remove_json_marker(path: Path) -> None:
+    """Remove a JSON upgrade marker file if present."""
+    try:
+        if path.exists():
+            path.unlink()
+    except OSError as exc:
+        logger.warning("Failed to remove upgrade marker %s: %s", path, exc)
