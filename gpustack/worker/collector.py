@@ -28,6 +28,7 @@ from gpustack.schemas.workers import (
     SystemInfo,
 )
 from gpustack.utils.profiling import time_decorator
+from gpustack.worker.docker_upgrade import DockerSelfProbe
 from gpustack.worker.topology_facts import facts_from_devices
 
 logger = logging.getLogger(__name__)
@@ -58,12 +59,14 @@ class WorkerStatusCollector:
         worker_ifname_getter: Callable[[], str],
         worker_id_getter: Callable[[], int],
         worker_uuid_getter: Callable[[], str],
+        docker_self_probe: Optional[DockerSelfProbe] = None,
     ):
         self._cfg = cfg
         self._worker_ip_getter = worker_ip_getter
         self._worker_ifname_getter = worker_ifname_getter
         self._worker_id_getter = worker_id_getter
         self._worker_uuid_getter = worker_uuid_getter
+        self._docker_self_probe = docker_self_probe or DockerSelfProbe(cfg=cfg)
         self._gpu_devices = cfg.get_gpu_devices()
         self._system_info = cfg.get_system_info()
         if self._gpu_devices and self._system_info:
@@ -151,6 +154,8 @@ class WorkerStatusCollector:
         if self._cfg.disable_worker_metrics:
             metrics_port = -1
 
+        upgrade_capability = self._collect_upgrade_capability(initial=initial)
+
         return WorkerStatusPublic(
             advertise_address=self._cfg.advertise_address or self._worker_ip_getter(),
             hostname=socket.gethostname(),
@@ -163,7 +168,18 @@ class WorkerStatusCollector:
             status=status,
             worker_uuid=self._worker_uuid_getter(),
             proxy_mode=self._cfg.proxy_mode,
+            upgrade_capability=upgrade_capability,
         )
+
+    def _collect_upgrade_capability(self, *, initial: bool) -> Optional[str]:
+        """Probe Docker self-upgrade capability before registration and refresh by ID on sync."""
+        try:
+            if initial:
+                return self._docker_self_probe.detect()
+            return self._docker_self_probe.refresh()
+        except Exception as exc:
+            logger.debug("Upgrade capability probe failed: %s", exc)
+            return None
 
     def _inject_topology_facts(self, status: WorkerStatus):
         """Where this worker is, as its devices report it.
