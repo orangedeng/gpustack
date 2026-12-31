@@ -5,9 +5,10 @@ from __future__ import annotations
 from collections import deque
 import copy
 import logging
+import os
 import threading
 import time
-from typing import Any, Callable, Deque, Dict, Optional, Set, Tuple
+from typing import Any, Callable, Deque, Dict, List, Optional, Set, Tuple
 
 from gpustack.config.config import Config
 from gpustack.schemas.cluster_upgrades import (
@@ -16,15 +17,19 @@ from gpustack.schemas.cluster_upgrades import (
 )
 from gpustack.utils.process import threading_stop_event
 from gpustack.worker.docker_upgrade import (
+    ENV_UPGRADE_PREDECESSOR_ID,
     NEW_CONTAINER_OBSERVE_POLL_SECONDS,
     NEW_CONTAINER_OBSERVE_SECONDS,
+    PREV_RETENTION_SECONDS,
     ROLLBACK_WINDOW_SECONDS,
     TAKEOVER_POLL_SECONDS,
     TAKEOVER_WAIT_SECONDS,
     DockerSelfProbe,
     _is_not_found_error,
     build_upgraded_container_create_kwargs,
+    cleanup_expired_prev_containers,
     create_docker_client,
+    has_docker_socket,
     read_container_log_tail,
     read_json_marker,
     remove_json_marker,
@@ -147,6 +152,38 @@ class DockerUpgradeManager:
 
     def set_on_report_enqueued(self, callback: Optional[Callable[[], None]]) -> None:
         self._on_report_enqueued = callback
+
+    def cleanup_expired_prev_containers(
+        self,
+        *,
+        retention_seconds: float = PREV_RETENTION_SECONDS,
+        now: Optional[float] = None,
+    ) -> List[str]:
+        """Remove stopped ``<self>-prev-<ts>`` containers older than 7 days."""
+        if not has_docker_socket():
+            return []
+        self_name = self._probe.container_name
+        predecessor_id = (
+            os.environ.get(ENV_UPGRADE_PREDECESSOR_ID) or ""
+        ).strip() or None
+        if not self_name and not predecessor_id:
+            return []
+        client = None
+        try:
+            client = self._docker_client_factory()
+            return cleanup_expired_prev_containers(
+                client,
+                self_container_name=self_name,
+                predecessor_id=predecessor_id,
+                retention_seconds=retention_seconds,
+                now=self._wall_time() if now is None else now,
+            )
+        except Exception as exc:
+            logger.debug("Skipping expired prev container cleanup: %s", exc)
+            return []
+        finally:
+            if client is not None:
+                _close_docker_client(client)
 
     def _load_startup_markers(self) -> None:
         """Queue post-rollback or post-takeover reports from persisted markers."""
