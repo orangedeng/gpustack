@@ -76,6 +76,7 @@ from gpustack.worker.worker_manager import WorkerManager
 from gpustack.worker.collector import WorkerStatusCollector
 from gpustack.worker.docker_upgrade import DockerSelfProbe
 from gpustack.worker.docker_upgrade_manager import DockerUpgradeManager
+from gpustack.worker.drain import WorkerDrainCoordinator
 from gpustack.worker.prerun_upgrade import (
     UpgradeRollbackError,
     WorkerTokenLockError,
@@ -168,6 +169,7 @@ class Worker:
             cfg=cfg,
             probe=self._docker_self_probe,
         )
+        self._drain_coordinator = WorkerDrainCoordinator()
         self._token_lock_fd: Optional[int] = None
 
         self._status_collector = WorkerStatusCollector(
@@ -409,7 +411,7 @@ class Worker:
 
         # Periodic threads use this loop to run coroutines, e.g. tunnel updates.
         self._loop = asyncio.get_running_loop()
-        add_signal_handlers_in_loop()
+        add_signal_handlers_in_loop(on_shutdown=self._drain_before_shutdown)
 
         takeover_marker = record_worker_start_and_check_crashloop(self._config)
         if not self._is_embedded:
@@ -518,6 +520,7 @@ class Worker:
                     authenticator=BearerTokenAuthenticator(
                         headers=self._clientset.headers
                     ),
+                    drain_coordinator=self._drain_coordinator,
                 )
                 self._create_async_task(self._message_client.run())
             else:
@@ -532,6 +535,18 @@ class Worker:
             await asyncio.to_thread(self._stop_trace_proxy)
             release_worker_token_lock(self._token_lock_fd)
             self._token_lock_fd = None
+
+    async def _drain_before_shutdown(self) -> None:
+        """Reject new proxy/tunnel requests and drain active ones up to 30 s."""
+        logger.info(
+            "Worker shutting down; draining %d active proxy/tunnel request(s) "
+            "(timeout=%.0fs)...",
+            self._drain_coordinator.active_requests,
+            self._drain_coordinator.drain_timeout_seconds,
+        )
+        drained = await self._drain_coordinator.wait_until_drained()
+        if drained:
+            logger.info("Worker drained all active proxy/tunnel requests cleanly.")
 
     async def _register_with_takeover_rollback(
         self, takeover_marker: Optional[Dict[str, Any]]
@@ -650,8 +665,10 @@ class Worker:
         )
         app.state.config = self._config
         app.state.token = read_worker_token(self._config.data_dir)
+        app.state.drain_coordinator = self._drain_coordinator
         app.state.readiness_check = (
             lambda: self._worker_manager.last_status_sync_monotonic is not None
+            and not self._drain_coordinator.is_draining
         )
         app.state.worker_ip_getter = self.worker_ip
         app.state.serve_manager = self._serve_manager
@@ -662,8 +679,10 @@ class Worker:
             self._serve_manager.record_successful_inference
         )
         app.add_middleware(proxy.WorkerProxyTracingMiddleware)
+        app.add_middleware(proxy.WorkerProxyDrainMiddleware)
         # Starlette executes the last-added middleware first. Resolve the
-        # local workload before tracing so every exported span has its identity.
+        # local workload before draining and tracing so routed requests enter
+        # the drain gate and exported spans retain their identity.
         app.add_middleware(proxy.WorkerProxyRoutingMiddleware)
         app.include_router(
             route_config.router,

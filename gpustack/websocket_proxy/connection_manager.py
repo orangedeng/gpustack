@@ -7,7 +7,7 @@ import asyncio
 import logging
 import urllib.parse
 import uuid
-from typing import Optional, Dict, TYPE_CHECKING, Union, Protocol
+from typing import Any, Optional, Dict, TYPE_CHECKING, Union, Protocol
 
 from gpustack import envs
 
@@ -196,8 +196,10 @@ class ClientConnectionManager:
     def __init__(
         self,
         websocket: Union["ClientConnection", "ServerConnection", "StarletteWebSocket"],
+        drain_coordinator: Optional[Any] = None,
     ) -> None:
         self.websocket = websocket
+        self._drain_coordinator = drain_coordinator
         self._connections: Dict[uuid.UUID, TunnelConnection] = {}
         self._tasks: set[asyncio.Task] = set()
         # Sessions whose CONNECT_REQUEST is still being handled, and those of
@@ -233,6 +235,12 @@ class ClientConnectionManager:
         connection = self.get_connection(msg.session_id)
 
         if isinstance(msg, ConnectRequestMessage):
+            if (
+                self._drain_coordinator is not None
+                and not self._drain_coordinator.try_enter_request()
+            ):
+                self._spawn(self._reject_draining_connect_request(msg))
+                return
             # Dialing the target can take up to its timeout; handled inline it
             # would hold up every other session on this WebSocket meanwhile.
             self._connecting.add(msg.session_id)
@@ -298,12 +306,37 @@ class ClientConnectionManager:
                 f"[ConnectionManager] Failed to close session {session_id}: {e}"
             )
 
+    async def _reject_draining_connect_request(
+        self, msg: ConnectRequestMessage
+    ) -> None:
+        retry_after = getattr(self._drain_coordinator, "retry_after_seconds", 5)
+        response = ConnectResponseMessage(
+            session_id=msg.session_id,
+            success=False,
+            error=(
+                f"503 Service Unavailable: worker is draining "
+                f"(Retry-After: {retry_after})"
+            ),
+        )
+        try:
+            await self._send_to_websocket(pack_message(response))
+        except Exception as send_error:
+            logger.debug(
+                f"[ClientConnectionManager] Could not reject connect request "
+                f"during drain: {send_error}"
+            )
+
+    def _release_drain_slot(self) -> None:
+        if self._drain_coordinator is not None:
+            self._drain_coordinator.exit_request()
+
     async def handle_client_connect_request(self, msg: ConnectRequestMessage) -> None:
         """Handle CONNECT_REQUEST: establish connection and respond"""
         logger.trace(
             f"[ClientConnectionManager] Handling CONNECT_REQUEST for {msg.target_url} (session_id={msg.session_id})"
         )
         target_connection = None
+        handed_off_to_tunnel = False
         try:
             parsed = urllib.parse.urlparse(msg.target_url)
             if parsed.scheme == "unix":
@@ -346,7 +379,9 @@ class ClientConnectionManager:
                     conn = self.pop_connection(session_id)
                     if conn:
                         await conn.close()
+                    self._release_drain_slot()
 
+            handed_off_to_tunnel = True
             self._spawn(tunnel_and_close())
 
         except Exception as e:
@@ -370,6 +405,9 @@ class ClientConnectionManager:
                     f"[ClientConnectionManager] Could not report the failure: "
                     f"{send_error}"
                 )
+        finally:
+            if not handed_off_to_tunnel:
+                self._release_drain_slot()
 
 
 class RemoteConnectionManager:

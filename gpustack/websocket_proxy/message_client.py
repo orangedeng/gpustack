@@ -9,7 +9,7 @@ import logging
 import random
 import time
 import uuid
-from typing import List, Optional
+from typing import Any, List, Optional
 from urllib.request import getproxies_environment, proxy_bypass_environment
 from websockets.asyncio.client import connect
 from websockets.exceptions import ConnectionClosed, InvalidProxy
@@ -77,6 +77,7 @@ class MessageClient:
         cidrs: Optional[List[str]] = None,
         unix_sockets: Optional[List[str]] = None,
         authenticator: Optional[Authenticator] = None,
+        drain_coordinator: Optional[Any] = None,
     ) -> None:
         # replace http(s):// with ws(s):// and append connect path
         self.server_uri = (
@@ -91,6 +92,7 @@ class MessageClient:
         self._authenticator = (
             authenticator if authenticator is not None else create_authenticator(None)
         )
+        self._drain_coordinator = drain_coordinator
         self._lock = asyncio.Lock()
         self._websocket = None
 
@@ -165,7 +167,10 @@ class MessageClient:
                     await self._websocket.close(code=1008, reason="CIDRs updated")
                     reconnect_delay = INITIAL_RECONNECT_DELAY
                     continue
-                connection_manager = ClientConnectionManager(self._websocket)
+                connection_manager = ClientConnectionManager(
+                    self._websocket,
+                    drain_coordinator=self._drain_coordinator,
+                )
                 heartbeat_task = asyncio.create_task(
                     self._send_heartbeats(self._websocket)
                 )

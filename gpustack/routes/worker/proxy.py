@@ -531,6 +531,38 @@ def _resolve_model_instance_endpoint(app: Any, raw_target: str):
     return endpoint, model_instance_id
 
 
+class WorkerProxyDrainMiddleware:
+    """Reject new ``/proxy/*`` requests with 503 + Retry-After while draining and track active ones."""
+
+    def __init__(self, app: ASGIApp):
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http" or not scope["path"].startswith("/proxy/"):
+            await self.app(scope, receive, send)
+            return
+        drain = getattr(scope["app"].state, "drain_coordinator", None)
+        if drain is None:
+            await self.app(scope, receive, send)
+            return
+        if not drain.try_enter_request():
+            response = JSONResponse(
+                status_code=503,
+                content=ErrorResponse(
+                    code=503,
+                    reason="Service Unavailable",
+                    message="Worker is shutting down",
+                ).model_dump(),
+                headers={"Retry-After": str(drain.retry_after_seconds)},
+            )
+            await response(scope, receive, send)
+            return
+        try:
+            await self.app(scope, receive, send)
+        finally:
+            drain.exit_request()
+
+
 class WorkerProxyRoutingMiddleware:
     """Resolve the local model-instance target port from the routing header."""
 
