@@ -59,6 +59,7 @@ from gpustack.routes import (
     worker_pools,
     clusters,
     cluster_topology,
+    cluster_upgrade,
     token,
     benchmarks,
     benchmark_profiles,
@@ -151,6 +152,8 @@ CLUSTER_SYSTEM_ROUTES = frozenset(
         ("PUT", clusters.cluster_apiserver_proxy),
         ("PATCH", clusters.cluster_apiserver_proxy),
         ("DELETE", clusters.cluster_apiserver_proxy),
+        ("GET", cluster_upgrade.get_cluster_upgrade_helper_plan),
+        ("POST", cluster_upgrade.report_cluster_upgrade_helper),
     }
 )
 _system_route_access = require_system_route_access(
@@ -261,6 +264,9 @@ v1_base_router.include_router(clusters.router, prefix="/clusters", tags=["Cluste
 # with cluster CRUD beyond the id in the path.
 v1_base_router.include_router(
     cluster_topology.router, prefix="/clusters", tags=["Clusters"]
+)
+v1_base_router.include_router(
+    cluster_upgrade.router, prefix="/clusters", tags=["Clusters"]
 )
 v1_base_router.include_router(
     cloud_credentials.router,
